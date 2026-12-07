@@ -1,4 +1,0 @@
-# herdr-core settings (%APPDATA%\herdr-core\config.toml on Windows, ~/.config/herdr-core/config.toml on macOS/Linux)
-# Short draft hold so agent-to-agent hc send reports deliver promptly.
-draft_wait = 5
-restore_screen = true

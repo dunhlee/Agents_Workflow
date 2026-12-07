@@ -16,13 +16,6 @@
   "files": [
     "bin/",
     "herdr/mods/workflow-studio/",
-    "herdr/templates/",
-    "herdr/config.toml",
-    "AGENTS.md",
-    "ORCHESTRATOR.md",
-    "IMPLEMENTER.md",
-    "PROJECT.md",
-    "MODELS.md",
     "README.md"
   ],
   "keywords": [
