@@ -6,29 +6,50 @@ A native [Herdr](https://herdr.dev) GUI wizard (`mods/workflow-studio`) and dete
 
 ---
 
+## Before you start
+
+You need:
+
+- **[Herdr](https://herdr.dev)** (`herdr-app` and `hc`). Install it with `irm https://herdr.dev/install.ps1 | iex` (Windows) or `curl -fsSL https://herdr.dev/install.sh | sh` (macOS / Linux).
+- **Git.** On Windows, [Git for Windows](https://git-scm.com/downloads): the project's `justfile` runs its recipes with the `sh.exe` it ships, and the installer puts that on your PATH for you.
+- **At least one coding agent CLI**, such as Claude Code, Antigravity, Gemini CLI or Codex. The wizard checks that each one you pick is signed in, with a **Sign in →** button if not.
+
+The wizard checks for the rest and installs it with one click where it can: [`just`](https://just.systems) 1.44 or newer, and the build tools your project's stack needs (for example `cargo-nextest` for Rust or `pnpm` for TypeScript).
+
 ## Install in 1 Command
 
-Prerequisite: [Herdr](https://herdr.dev) installed (`herdr-app` + `hc`) and `git`.
-
-### Option 1: `npx` (Windows, macOS & Linux)
-```sh
-npx github:dunhlee/Agents_Workflow
+**Windows (standard, non-Administrator PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/dunhlee/Agents_Workflow/main/install.ps1 | iex
 ```
-
-### Option 2: `curl` (macOS / Linux) & `irm` (Windows PowerShell)
 
 **macOS / Linux:**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dunhlee/Agents_Workflow/main/install.sh | sh
 ```
 
-**Windows (standard non-Admin PowerShell):**
-```powershell
-irm https://raw.githubusercontent.com/dunhlee/Agents_Workflow/main/install.ps1 | iex
+**Or with `npx`** (any platform; needs [Node.js](https://nodejs.org) 18 or newer):
+```sh
+npx github:dunhlee/Agents_Workflow
 ```
 
-### Option 3: Herdr Mods Gallery (`herdr.dev/mods`)
-Add the GitHub topic **`herdr-mod`** to the repository—Herdr indexes `herdr/RECIPE.md` and `herdr/mods/workflow-studio/` automatically on `herdr.dev/mods`.
+Each one installs the Workflow Studio mod into Herdr, starts Herdr if it isn't running, and opens the wizard. The repository also carries the `herdr-mod` topic for Herdr's mod gallery at [herdr.dev/mods](https://herdr.dev/mods).
+
+---
+
+## Your First Five Minutes
+
+1. **Pick a folder.** An existing project, or a new folder for a new one. The wizard picks the tech stack from the files it finds there (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, ...), or **General** for an empty folder.
+2. **Pick your agents.** One Orchestrator (`lead`) that plans and reviews, and the Implementers that write the code: one agent for all three tiers, or **Customize per tier…**. Click **Verify Sign-In**, and **Install N missing →** if the Gate Toolchain lists anything missing.
+3. **Click Launch Project in Herdr.** The wizard:
+   - writes the workflow files into the folder: `ORCHESTRATOR.md`, `IMPLEMENTER.md`, `PROJECT.md`, `MODELS.md`, `AGENTS.md`, a `justfile` with the quality gates, and `CLAUDE.md` / `GEMINI.md` / `.codex/config.toml` only for the agents you chose. Files already there are kept unless you turn on **Overwrite**;
+   - writes this project's Herdr templates (`<project>-lead`, `<project>-impl-t1..t3`; `MODELS.md` lists them);
+   - in a new folder, runs `git init` and commits only the files it wrote;
+   - opens a Herdr space named after the folder, with the Orchestrator running in a `lead` tab.
+4. **Talk to the lead.** It reads the protocol, looks at your repo, and suggests changes to `PROJECT.md` and the `justfile` (your real build and test commands). In an existing repo it asks to commit the workflow files first, because worktrees only see committed files. Then tell it what to build.
+5. **Watch the work happen.** The lead splits your goal into small tasks, gives each its own Git worktree (`../wt-<task>`, branch `feat/<task>`), and starts an Implementer for it with `hc run`. Workers appear as Herdr terminals. When one finishes, the lead rebases it, runs the gates (`just check`, `just cov`, `just verify-strict`, depending on rigor) and reviews the diff, then brings you a summary. **You approve each merge**, and you answer any permission prompt a worker shows in its own tab; the lead never answers those for you.
+
+Useful while it runs: `hc ls` (live workers), `hc read <name>` (a worker's screen), `hc templates` (this project's templates).
 
 ---
 
@@ -37,7 +58,7 @@ Add the GitHub topic **`herdr-mod`** to the repository—Herdr indexes `herdr/RE
 Once installed, open the GUI inside Herdr via:
 - **`Ctrl+Shift+P`** (`Cmd+Shift+P` on macOS) → **`Workflow Studio: New / Setup Project…`**
 - Clicking the **`workflow`** button in the top bar (if added to your layout)
-- Running `npx github:dunhlee/Agents_Workflow` (or `just gui` from a local clone)
+- Re-running any install command above (or `just gui` from a local clone)
 
 ## Updating
 
