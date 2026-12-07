@@ -46,6 +46,65 @@ const GIT_BASELINE_SH = 'cd "$1" || exit 1; b="$2"; shift 2; '
   + 'git rev-parse -q --verify HEAD >/dev/null && exit 0; '
   + 'git add -- "$@" && git commit -q -m "chore: bootstrap multi-agent workflow"';
 
+// Updates. Releases are this repo's vX.Y.Z tags; MOD_VERSION must equal package.json's "version"
+// and the tag it ships in. Nothing reaches the network until the person clicks "Check for updates".
+const MOD_VERSION = "0.1.2";
+const UPDATE_REPO = "dunhlee/Agents_Workflow";
+const RELEASE_TAG_RE = /^v(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/;
+
+function versionParts(v) {
+  const m = RELEASE_TAG_RE.exec(v.startsWith("v") ? v : "v" + v);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+function compareVersions(a, b) {
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  return 0;
+}
+
+// The newest vX.Y.Z tag in `git ls-remote --tags --refs` output, or null.
+function latestReleaseTag(lsRemote) {
+  let best = null;
+  for (const line of String(lsRemote).split(/\r?\n/)) {
+    const ref = line.split("\t")[1] || "";
+    if (!ref.startsWith("refs/tags/")) continue;
+    const tag = ref.slice("refs/tags/".length);
+    const parts = versionParts(tag);
+    if (parts && (!best || compareVersions(parts, best.parts) > 0)) best = { tag, parts };
+  }
+  return best ? best.tag : null;
+}
+
+// PowerShell's -EncodedCommand takes base64 of UTF-16LE. The script then reaches PowerShell with no
+// quotes or `$` for the tab's own shell to reinterpret on the way.
+function psEncodedCommand(script) {
+  const bytes = [];
+  for (let i = 0; i < script.length; i++) {
+    const c = script.charCodeAt(i);
+    bytes.push(c & 255, c >> 8);
+  }
+  const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);
+    out += A[(n >> 18) & 63] + A[(n >> 12) & 63]
+      + (i + 1 < bytes.length ? A[(n >> 6) & 63] : "=") + (i + 2 < bytes.length ? A[n & 63] : "=");
+  }
+  return out;
+}
+
+// The argv for a tab that runs release `tag`'s own installer, pinned to that tag.
+function updateArgv(tag, isWin) {
+  if (!RELEASE_TAG_RE.test(tag)) throw new Error(`Not a release tag: ${tag}`);
+  const raw = `https://raw.githubusercontent.com/${UPDATE_REPO}/${tag}`;
+  if (isWin) {
+    const script = "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; "
+      + `$env:WORKFLOW_STUDIO_REF = '${tag}'; irm ${raw}/install.ps1 | iex`;
+    return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", psEncodedCommand(script)];
+  }
+  return ["sh", "-c", `curl -fsSL ${raw}/install.sh | WORKFLOW_STUDIO_REF=${tag} sh`];
+}
+
 // Windows: put Git for Windows' bin/ (sh.exe, needed by the generated justfile) on the *User* PATH.
 // Reads the raw registry value so %VAR% entries and the REG_EXPAND_SZ type survive (the
 // [Environment] Get/Set pair would expand them and rewrite the value as REG_SZ), then nudges
@@ -150,6 +209,7 @@ export default class WorkflowStudio extends View {
     this.busy = false;
     this.busyText = "";
     this.error = null;
+    this.update = { state: "idle", tag: null }; // idle | checking | current | available | error
 
     if (checking()) return;
 
@@ -303,6 +363,54 @@ export default class WorkflowStudio extends View {
       run("tab.new", { name: "install-codex", task: "npm install -g @openai/codex && codex login" });
       this.close();
     }
+  }
+
+  // Asks GitHub (through git, which the workflow needs anyway) for the release tags.
+  checkForUpdates(cx) {
+    if (this.update.state === "checking") return;
+    this.update = { state: "checking", tag: null };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("git", ["-c", "credential.interactive=never", "ls-remote", "--tags", "--refs",
+          `https://github.com/${UPDATE_REPO}.git`], { cwd: home(), timeout: 20000 });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout || `git exited ${r.code}`).trim());
+        const tag = latestReleaseTag(r.stdout);
+        if (!tag) throw new Error("No release tags found.");
+        const newer = compareVersions(versionParts(tag), versionParts(MOD_VERSION)) > 0;
+        this.update = { state: newer ? "available" : "current", tag };
+      } catch (e) {
+        this.update = { state: "error", tag: null };
+        notify({ title: "Update check failed", body: String((e && e.message) ? e.message : e).slice(0, 300), level: "warning" });
+      }
+      cx.notify();
+    });
+  }
+
+  // Runs the release's installer in its own tab, where its output stays readable; it replaces this
+  // mod's files (Herdr reloads them) and reopens the wizard.
+  installUpdate() {
+    const tag = this.update.tag;
+    if (this.update.state !== "available" || !tag) return;
+    run("tab.new", { name: `update-workflow-studio-${tag}`, argv: updateArgv(tag, this.isWindows()) });
+    this.close();
+  }
+
+  renderUpdateControl(t) {
+    const u = this.update;
+    if (u.state === "checking") {
+      return h_flex().h(24).px(9).flex_none().items_center().rounded(6).border_1().border_color(t.border)
+        .text_size(S().small).text_color(t.muted).child("Checking…");
+    }
+    if (u.state === "available") {
+      return h_flex().id("install-update").h(24).px(9).gap(5).flex_none().items_center().rounded(6)
+        .bg(t.solid).border_1().border_color(t.solid).text_size(S().small).font_semibold().text_color(t.solid_foreground)
+        .cursor_pointer().hover((s) => s.opacity(0.88)).active((s) => s.opacity(0.72))
+        .on_mouse_down("left", stop).on_click(() => this.installUpdate())
+        .child(`Update to ${u.tag} →`);
+    }
+    const label = u.state === "current" ? "Up to date" : (u.state === "error" ? "Retry update check" : "Check for updates");
+    return secondaryBtn("check-updates", label, t, (_e, cx) => this.checkForUpdates(cx), true);
   }
 
   // Validates the folder field: an absolute local path that is not the home folder or a drive root.
@@ -532,10 +640,13 @@ export default class WorkflowStudio extends View {
       .child(h_flex().h(52).px(18).gap(10).flex_none().items_center().border_b(1).border_color(t.border)
         .child(image("mods/workflow-studio/logo.svg").w(28).h(28).flex_none())
         .child(v_flex().flex_1().min_w(0).gap(1)
-          .child(div().text_size(s.title).font_semibold().child("Workflow Studio"))
+          .child(h_flex().gap(6).items_baseline()
+            .child(div().text_size(s.title).font_semibold().child("Workflow Studio"))
+            .child(div().text_size(s.small).text_color(t.muted).child(`v${MOD_VERSION}`)))
           .child(div().text_size(s.small).text_color(t.muted).child(
             `Choose your Orchestrator & Workers from ${this.installedAgents.length || "installed"} detected agent CLI(s)`
           )))
+        .child(this.renderUpdateControl(t))
         .child(h_flex().h(20).px(6).items_center().rounded(4).border_1().border_color(t.border).text_size(s.small - 1).text_color(t.muted).child("Esc"))
         .child(secondaryBtn("close-top", "Close", t, () => this.close(), true)))
 

@@ -38,3 +38,7 @@ Once installed, open the GUI inside Herdr via:
 - **`Ctrl+Shift+P`** (`Cmd+Shift+P` on macOS) → **`Workflow Studio: New / Setup Project…`**
 - Clicking the **`workflow`** button in the top bar (if added to your layout)
 - Running `npx github:dunhlee/Agents_Workflow` (or `just gui` from a local clone)
+
+## Updating
+
+Herdr never updates mods you added. Click **Check for updates** in the wizard's header: when a newer release exists it becomes **Update to vX.Y.Z →**, which runs that release's installer in a new tab. Re-running any install command above works too. Projects you already set up keep their files: open the wizard on the project, turn on **Overwrite** and click Launch to regenerate them (changed files are kept as `*.bak`).
