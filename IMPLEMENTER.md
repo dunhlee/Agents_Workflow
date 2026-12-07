@@ -15,6 +15,8 @@ Read `PROJECT.md` (for stack, active gates, and guardrails) and `.tasks/<task-id
   - Never delete, weaken, or skip/ignore pre-existing contract tests (`just audit` enforces this mechanically). You may add unit tests for internal helpers.
   - Never run `git commit --amend`, `git rebase`, `git push`, or rewrite commit history—keep the `contract: <task-id>` commit intact and create a fresh commit (`impl: <task-id>`).
 - **No unauthorized escape hatches:** Do not introduce any forbidden escape hatches listed in `PROJECT.md` into non-test code (`just audit` scans added lines automatically).
+- **Gates are not yours to change:** Never create or move `contract/*` tags or write `contract:` commits, and never run gates with overrides (`allow_escapes=true`, a lower `cov_threshold`).
+- **Herdr:** Use `hc` only to `hc send` your report to the terminal named in your task. Never start, stop or type into other terminals.
 - **No tautological tests (Equivalent Mutant / Untestable Line Valve):** Never write meaningless assertions just to force 100% coverage. If a defensive branch is genuinely unreachable, report the exact `file:line` and technical reason to the Orchestrator so an exception can be verified.
 
 ---

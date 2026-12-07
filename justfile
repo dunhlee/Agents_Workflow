@@ -1,5 +1,7 @@
 # Multi-agent deterministic quality gates & worktree lifecycle (Rust default; adapt per PROJECT.md).
 # Requires: cargo-nextest, cargo-llvm-cov, cargo-mutants, diff-cover (sccache recommended).
+# The gate recipes below run in Windows PowerShell; on macOS/Linux use the POSIX-sh justfile that
+# Workflow Studio generates for each project (`just gui` installs the mod on every platform).
 
 set windows-shell := ["powershell.exe", "-NoProfile", "-Command"]
 set script-interpreter := ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
@@ -7,7 +9,7 @@ set script-interpreter := ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "
 base := "main"
 cov_threshold := "100"
 allow_escapes := "false"
-escape_regex := '#\[allow\(|unsafe\b|\.unwrap\(\)|\.expect\(|panic!\(|todo!\(|dbg!\(|//\s*mutants:skip'
+escape_regex := '#!?\[allow\(|unsafe\b|\.unwrap\(\)|\.expect\(|panic!\(|todo!\(|dbg!\(|mutants::skip|//\s*mutants:skip'
 
 # 1. Fast inner loop while implementing (fmt + strict clippy + nextest failures only)
 check:
@@ -21,21 +23,35 @@ audit:
     $ErrorActionPreference = "Stop"
     $mb = (git merge-base {{base}} HEAD).Trim()
 
-    # A. Verify pre-existing contract tests in tests/ were not weakened, deleted, or #[ignore]d
-    $contractSha = (git log "$mb..HEAD" --grep="^contract:" --format="%H" -n 1)
+    # A. Contract tests are immutable. Reference: tag contract/<id> (pinned by the Orchestrator), else the
+    #    FIRST `contract:` commit on this branch, so a later `contract:` commit cannot re-baseline them.
+    $branch = "$(git symbolic-ref -q --short HEAD)".Trim()
+    $contractSha = "$(git rev-parse -q --verify "refs/tags/contract/$($branch -replace '^feat/', '')^{commit}")".Trim()
+    if (-not $contractSha) {
+        $contractSha = "$(git log --reverse --format=%H --grep='^contract:' "$mb..HEAD" | Select-Object -First 1)".Trim()
+    }
     if ($contractSha) {
-        $contractSha = $contractSha.Trim()
-        if (Test-Path "tests") {
-            $testDiff = git diff --unified=0 $contractSha -- tests/
-            $tampered = $testDiff | Where-Object { $_ -match '^-[^-]' -or $_ -match '^\+.*#\[ignore' }
-            if ($tampered) {
-                Write-Error "Contract test immutability violation relative to $contractSha ('tests/' modified or #[ignore] added):`n$($tampered -join "`n")"
+        $contractFiles = @(git diff-tree --no-commit-id --name-only -r $contractSha -- tests/)
+        if ($contractFiles.Count -gt 0) {
+            git diff --quiet --no-ext-diff $contractSha -- $contractFiles
+            if ($LASTEXITCODE -ne 0) {
+                Write-Error "Contract tests changed since $contractSha (they are immutable; add new tests in new files):`n$((git diff --stat --no-ext-diff $contractSha -- $contractFiles) -join "`n")"
                 exit 1
             }
         }
     }
+    # B. Tests in tests/ are never weakened, deleted or #[ignore]d after the contract (or the merge-base).
+    $ref = if ($contractSha) { $contractSha } else { $mb }
+    if (Test-Path "tests") {
+        $testDiff = git diff --no-ext-diff --unified=0 $ref -- tests/
+        $tampered = $testDiff | Where-Object { $_ -match '^-[^-]' -or $_ -match '^\+.*#\[ignore' }
+        if ($tampered) {
+            Write-Error "Test immutability violation relative to $ref ('tests/' lines removed or #[ignore] added):`n$($tampered -join "`n")"
+            exit 1
+        }
+    }
 
-    # B. Scan added lines in src/ (excluding #[cfg(test)] blocks) for unauthorized escape hatches
+    # C. Scan added lines in src/ (excluding #[cfg(test)] blocks) for unauthorized escape hatches
     if ("{{allow_escapes}}" -ne "true" -and (Test-Path "src")) {
         $violations = @()
         $changedFiles = git diff --name-only --diff-filter=AM $mb -- "src/"
@@ -104,21 +120,28 @@ verify-strict: cov
     cargo mutants --in-diff target/branch.diff --test-tool nextest --output target/mutants
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+# Task ids arrive as exported `$id` parameters (read from $env:id, never spliced into script text) and are
+# validated first, so an id cannot inject PowerShell or escape `../wt-<id>`.
+
 # Create an isolated worktree for a task (`just wt-new auth-token`)
 [script]
-wt-new id:
+wt-new $id:
     $ErrorActionPreference = "Stop"
-    $wt = "../wt-{{id}}"
-    git worktree add $wt -b "feat/{{id}}" {{base}}
+    $id = $env:id
+    if ($id -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') { Write-Error "invalid task id '$id' (use letters, digits, . _ -)"; exit 1 }
+    $wt = "../wt-$id"
+    git worktree add $wt -b "feat/$id" {{base}}
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     New-Item -ItemType Directory -Force -Path "$wt/.tasks" | Out-Null
-    Write-Host "Created worktree $wt on branch feat/{{id}}"
+    Write-Host "Created worktree $wt on branch feat/$id"
 
 # Rebase a task worktree onto latest base branch and run fast checks before merge
 [script]
-wt-sync id:
+wt-sync $id:
     $ErrorActionPreference = "Stop"
-    Push-Location "../wt-{{id}}"
+    $id = $env:id
+    if ($id -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') { Write-Error "invalid task id '$id' (use letters, digits, . _ -)"; exit 1 }
+    Push-Location "../wt-$id"
     try {
         git rebase {{base}}
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -130,17 +153,24 @@ wt-sync id:
 
 # Remove a merged task worktree and its local feature branch (`just wt-clean auth-token`)
 [script]
-wt-clean id:
+wt-clean $id:
     $ErrorActionPreference = "Stop"
-    $wt = "../wt-{{id}}"
-    if (Test-Path "$wt/target") {
-        Remove-Item -Recurse -Force "$wt/target" -ErrorAction SilentlyContinue
+    $id = $env:id
+    if ($id -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') { Write-Error "invalid task id '$id' (use letters, digits, . _ -)"; exit 1 }
+    $wt = "../wt-$id"
+    if (Test-Path -LiteralPath "$wt/target") {
+        Remove-Item -LiteralPath "$wt/target" -Recurse -Force -ErrorAction SilentlyContinue
     }
     git worktree remove $wt
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    git branch -d "feat/{{id}}"
+    git branch -d "feat/$id"
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $ErrorActionPreference = "Continue"
+    git tag -d "contract/$id" 2>&1 | Out-Null
+    exit 0
 
 # Install Herdr templates (`impl-t1`, `impl-t2`, `impl-t3`) and default config into %APPDATA%\herdr-core
+[windows]
 [script]
 herdr-setup:
     $ErrorActionPreference = "Stop"
@@ -155,10 +185,17 @@ herdr-setup:
     }
     Write-Host "Installed Herdr templates to $tplDir. Run 'hc templates' to verify."
 
-# Full Option A project bootstrap: verifies Claude & Gemini auth, installs Herdr templates, scaffolds repo, and opens herdr-app
+# Full Option A project bootstrap (Windows only): verifies Claude & Gemini auth, installs Herdr templates, scaffolds repo, and opens herdr-app
+[windows]
 project-init path=".":
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{{justfile_directory()}}/Setup-HerdrProject.ps1" -ProjectPath "{{path}}"
 
 # Install/update the native Workflow Studio GUI mod and open it inside Herdr
+[windows]
 gui:
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{{justfile_directory()}}/install.ps1"
+
+# Install/update the native Workflow Studio GUI mod and open it inside Herdr (macOS / Linux)
+[unix]
+gui:
+    sh "{{justfile_directory()}}/install.sh"

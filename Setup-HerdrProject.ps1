@@ -104,11 +104,19 @@ $shCheck = Invoke-Native { cmd.exe /c "where sh" }
 if (-not $shCheck.Success -or -not $shCheck.Output) {
     $gitRoot = Split-Path (Split-Path $HerdrBins["git"] -Parent) -Parent
     $gitBinDir = Join-Path $gitRoot "bin"
-    if (Test-Path (Join-Path $gitBinDir "sh.exe")) {
-        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        if ($userPath -notlike "*$gitBinDir*") {
-            [Environment]::SetEnvironmentVariable("Path", "$userPath;$gitBinDir", "User")
-        }
+    if (Test-Path -LiteralPath (Join-Path $gitBinDir "sh.exe")) {
+        # Edit the raw registry value so %VAR% entries and the REG_EXPAND_SZ type survive
+        # ([Environment]::Get/SetEnvironmentVariable would expand them and store REG_SZ).
+        $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        try {
+            $raw = [string]$envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $parts = @($raw -split ';' | Where-Object { $_ })
+            if (-not ($parts | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ieq $gitBinDir.TrimEnd('\') })) {
+                $envKey.SetValue('Path', (($parts + $gitBinDir) -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', '1', 'User')
+                [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', $null, 'User')
+            }
+        } finally { $envKey.Close() }
         $env:Path = "$env:Path;$gitBinDir"
         Write-Ok "Added '$gitBinDir' (POSIX sh.exe for Herdr templates) to User PATH."
     } else {
@@ -222,7 +230,8 @@ if ($SelectedClis -contains "codex") {
     if (-not $codexStatus.Success) {
         if ($env:OPENAI_API_KEY) {
             Write-Host "  ... Authenticating Codex via OPENAI_API_KEY..." -ForegroundColor DarkGray
-            [void](Invoke-Native { cmd.exe /c "echo %OPENAI_API_KEY% | codex login --with-api-key" })
+            # Pipe the key on stdin (never on a command line). cmd's `echo %KEY% |` appended a trailing space.
+            [void](Invoke-Native { $env:OPENAI_API_KEY | codex login --with-api-key })
         } else {
             Write-Warn "Codex is not signed in. Launching 'codex login' (sign in via your browser)..."
             codex login
@@ -287,7 +296,9 @@ $tplMapping = @{
 foreach ($kv in $tplMapping.GetEnumerator()) {
     $p = Join-Path $herdrTplDir $kv.Key
     if (Test-Path $p) {
-        $c = (Get-Content $p -Raw) -replace '^\uFEFF', ''
+        # Read as UTF-8 explicitly: Windows PowerShell 5.1's Get-Content reads BOM-less files as ANSI,
+        # which turned the em dash in the templates into mojibake ("\u00E2\u20AC\u201D") on every run.
+        $c = [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8) -replace '^\uFEFF', ''
         $c = $c -replace '(?m)^command:\s*\S+.*$', "command: $($kv.Value)"
         [System.IO.File]::WriteAllText($p, $c, $utf8NoBom)
     }

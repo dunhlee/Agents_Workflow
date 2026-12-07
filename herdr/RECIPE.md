@@ -8,8 +8,19 @@ Native Herdr GUI setup wizard for LLM-agnostic Orchestrator + Implementer multi-
 
 - `mods/workflow-studio/mod.json`: registers the `Workflow Studio: New / Setup Project…` command palette entry (`mod.open`) and 720×650 dialog sizing.
 - `mods/workflow-studio/main.js`: GPUI dialog & optional top-bar toggle button (`props.role === "toggle"`).
+- Art: `mods/workflow-studio/logo.svg`, a full-color 64×64 tile (graphite `#2e3442`→`#171b23` gradient, amber lead node `#ffd98a`→`#f59e42` wired to three worker rings in teal `#5fd3c0`, blue `#6aa9f2` and violet `#a88bf0` for tiers 1–3), drawn with `image()` at 28px in the dialog header; `mods/workflow-studio/mark.svg`, the same glyph as a 16×16 single-color line icon, tinted `accent` via `svg()` at 14px in the top-bar toggle.
 - `mods/workflow-studio/templates.js` & `protocols.js`: pure generators for Herdr templates (`lead.md`, `impl-t1..t3.md`) and repo protocol files (`ORCHESTRATOR.md`, `IMPLEMENTER.md`, `PROJECT.md`, `MODELS.md`, `AGENTS.md`, vendor `.md` entrypoints, and `justfile`).
-- Access disclosure: runs local `sh` / `git` / agent CLIs via `exec` to verify sign-in status, writes Herdr templates to `herdr-core/templates`, and scaffolds workflow files into the folder you choose. Makes no background network requests on its own.
+- Access disclosure. The mod makes no network requests itself, but on your clicks it:
+  - runs local `sh`, `git` and agent CLIs via `exec`. **Verify Sign-In** runs `claude auth status` and `codex login status`, and for Antigravity/Gemini a one-line live prompt (`agy -p` / `gemini -p`) that uses a few tokens;
+  - **Install CLI →** opens a tab running `npm install -g @openai/codex && codex login`;
+  - **Launch** writes `lead.md` and `impl-t1..t3.md` into the global `herdr-core/templates` folder (a differing existing template is kept as `*.bak`) and, on Windows, appends Git for Windows' `bin` (for `sh.exe`) to your **User PATH**;
+  - scaffolds workflow files into the folder you choose (existing files are kept unless *Overwrite* is on; then a differing file is first saved as `*.bak`), merges missing lines into `.gitignore`, and in a new repository runs `git init` and commits **only** the files it wrote.
+
+## Watch out
+
+- The `lead` / `impl-t*` templates are global to herdr-core, so the most recent launch decides which agents every project's `hc run impl-t2` starts. `MODELS.md` records each project's intended fleet.
+- The target must be an absolute local path, not your home folder, a drive root, or a folder nested inside another Git repository.
+- Generated `justfile`s need `just` >= 1.44 and a POSIX `sh` (Git for Windows' on Windows).
 
 ## Done when
 

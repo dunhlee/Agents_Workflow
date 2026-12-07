@@ -7,3 +7,7 @@
 # Orchestrator local ledger & worker logs (kept out of branches to prevent merge conflicts)
 /.tasks/STATUS.md
 /.tasks/*.log
+
+# Written by `herdr-app check` into mod folders (editor typings)
+/herdr/mods/*/jsconfig.json
+/herdr/mods/*/*.d.ts

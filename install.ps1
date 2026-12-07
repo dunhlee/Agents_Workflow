@@ -19,16 +19,29 @@ if (-not $herdrCmd) {
     throw "Herdr ('herdr-app') was not found on PATH. Install Herdr first: irm https://herdr.dev/install.ps1 | iex"
 }
 
-# Ensure Git for Windows' POSIX sh.exe is on User PATH (required by Herdr templates)
+# Ensure Git for Windows' POSIX sh.exe is on the User PATH (the generated justfile runs recipes with sh).
+# Edits the raw registry value so %VAR% entries and the REG_EXPAND_SZ type survive; the
+# [Environment]::Get/SetEnvironmentVariable pair would expand them and rewrite the value as REG_SZ.
+function Add-UserPathEntry([string]$Dir) {
+    $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    try {
+        $raw = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $parts = @($raw -split ';' | Where-Object { $_ })
+        if ($parts | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ieq $Dir.TrimEnd('\') }) { return }
+        $k.SetValue('Path', (($parts + $Dir) -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    } finally { $k.Close() }
+    # Broadcast WM_SETTINGCHANGE so newly started programs see the change.
+    [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', '1', 'User')
+    [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', $null, 'User')
+    Write-Host "Added $Dir (POSIX sh) to your User PATH" -ForegroundColor DarkGray
+}
+
 $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
 if ($gitCmd) {
     $gitBin = Join-Path (Split-Path (Split-Path $gitCmd.Source -Parent) -Parent) "bin"
-    if (Test-Path (Join-Path $gitBin "sh.exe")) {
-        $uPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        if ($uPath -notlike "*$gitBin*") {
-            [Environment]::SetEnvironmentVariable("Path", "$uPath;$gitBin", "User")
-        }
-        $env:Path = "$env:Path;$gitBin"
+    if (Test-Path -LiteralPath (Join-Path $gitBin "sh.exe")) {
+        Add-UserPathEntry $gitBin
+        if (($env:Path -split ';') -notcontains $gitBin) { $env:Path = "$env:Path;$gitBin" }
     }
 }
 
@@ -45,11 +58,16 @@ try {
         if ($RepoSlug -match "^OWNER/") {
             throw "Set `$env:WORKFLOW_STUDIO_REPO = '<github-user>/<repo>' (or replace OWNER/Agents_Workflow in install.ps1 before publishing)."
         }
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         $tempDir = Join-Path $env:TEMP "workflow-studio-$(Get-Random)"
         New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
         $tarPath = Join-Path $tempDir "repo.tar.gz"
-        $url = "https://codeload.github.com/$RepoSlug/tar.gz/refs/heads/$RepoRef"
+        # A bare ref accepts a branch, a tag or a commit SHA, so installs can be pinned:
+        #   $env:WORKFLOW_STUDIO_REF = 'v0.1.0'
+        if ($RepoSlug -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $RepoRef -notmatch '^[A-Za-z0-9_./-]+$') {
+            throw "Invalid WORKFLOW_STUDIO_REPO ('$RepoSlug') or WORKFLOW_STUDIO_REF ('$RepoRef')."
+        }
+        $url = "https://codeload.github.com/$RepoSlug/tar.gz/$RepoRef"
         Write-Host "Downloading Workflow Studio from github.com/$RepoSlug ($RepoRef)…" -ForegroundColor Cyan
         Invoke-WebRequest -Uri $url -OutFile $tarPath -UseBasicParsing
         tar.exe -xzf $tarPath -C $tempDir

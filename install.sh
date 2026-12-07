@@ -30,10 +30,18 @@ else
       exit 1
       ;;
   esac
+  # A bare ref accepts a branch, a tag or a commit SHA, so installs can be pinned:
+  #   curl -fsSL .../install.sh | WORKFLOW_STUDIO_REF=v0.1.0 sh
+  case "$REPO_SLUG" in
+    */*/*|/*|*/|*[!A-Za-z0-9_./-]*) echo "Error: invalid WORKFLOW_STUDIO_REPO '$REPO_SLUG'" >&2; exit 1 ;;
+    */*) ;;
+    *) echo "Error: WORKFLOW_STUDIO_REPO must be '<owner>/<repo>'" >&2; exit 1 ;;
+  esac
+  case "$REPO_REF" in ""|*[!A-Za-z0-9_./-]*) echo "Error: invalid WORKFLOW_STUDIO_REF '$REPO_REF'" >&2; exit 1;; esac
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/workflow-studio.XXXXXX")"
   trap 'rm -rf "$TMP_DIR"' EXIT
   echo "Downloading Workflow Studio from github.com/$REPO_SLUG ($REPO_REF)…"
-  curl -fsSL "https://codeload.github.com/$REPO_SLUG/tar.gz/refs/heads/$REPO_REF" | tar -xz -C "$TMP_DIR"
+  curl -fsSL "https://codeload.github.com/$REPO_SLUG/tar.gz/$REPO_REF" | tar -xz -C "$TMP_DIR"
   SRC_MOD="$(find "$TMP_DIR" -path '*/herdr/mods/workflow-studio/main.js' | head -n 1)"
   if [ -z "$SRC_MOD" ]; then
     echo "Error: Archive did not contain herdr/mods/workflow-studio/main.js" >&2

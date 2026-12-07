@@ -13,12 +13,25 @@
       "Bash(git status*)",
       "Bash(git diff*)",
       "Bash(git log*)",
+      "Bash(git show*)",
       "Bash(git add *)",
       "Bash(git commit -m *)",
-      "Bash(hc *)"
+      "Bash(hc run *)",
+      "Bash(hc wait*)",
+      "Bash(hc read *)",
+      "Bash(hc send *)",
+      "Bash(hc ls*)",
+      "Bash(hc get *)",
+      "Bash(hc templates*)",
+      "Bash(hc --skill*)"
     ],
     "deny": [
-      "Bash(git reset --hard*)"
+      "Bash(git reset --hard*)",
+      "Bash(git commit --amend*)",
+      "Bash(git commit * --amend*)",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(hc keys *)"
     ]
   }
 }

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2e3442"/>
+      <stop offset="1" stop-color="#171b23"/>
+    </linearGradient>
+    <linearGradient id="lead" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffd98a"/>
+      <stop offset="1" stop-color="#f59e42"/>
+    </linearGradient>
+    <linearGradient id="wire" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f5b35a"/>
+      <stop offset="1" stop-color="#8fa3c0"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffb84d" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#ffb84d" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="14" fill="url(#tile)"/>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="13.5" fill="none" stroke="#ffffff" stroke-opacity="0.09"/>
+  <circle cx="32" cy="18" r="13" fill="url(#glow)"/>
+  <path d="M32 25V44M14 44v-2.5A7.5 7.5 0 0 1 21.5 34h21A7.5 7.5 0 0 1 50 41.5V44" fill="none" stroke="url(#wire)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="32" cy="18" r="7" fill="url(#lead)"/>
+  <ellipse cx="29.6" cy="15.4" rx="2.6" ry="1.8" transform="rotate(-35 29.6 15.4)" fill="#ffffff" fill-opacity="0.45"/>
+  <circle cx="14" cy="49.5" r="5" fill="#171b23" stroke="#5fd3c0" stroke-width="3"/>
+  <circle cx="32" cy="49.5" r="5" fill="#171b23" stroke="#6aa9f2" stroke-width="3"/>
+  <circle cx="50" cy="49.5" r="5" fill="#171b23" stroke="#a88bf0" stroke-width="3"/>
+</svg>

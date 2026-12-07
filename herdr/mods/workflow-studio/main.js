@@ -3,21 +3,78 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import {
-  exec, home, checking, spaces, knownAgents, pickFolder, run,
+  exec, hc, home, checking, spaces, knownAgents, pickFolder, run,
   openOverlay, closeOverlay, notify, theme, settings, window as appWindow, props as blockProps,
 } from "herdr";
 import {
   STACKS, RIGORS, workerTierHint, commandForAgent, leadArgvForAgent,
-  buildHerdrTemplates, buildProjectFiles,
+  buildHerdrTemplates, buildProjectFiles, GENERATED_MARKER,
 } from "./templates.js";
 import { STATUS_LEDGER_MD } from "./protocols.js";
 
-const BOOT_PROMPT = "Read ORCHESTRATOR.md, PROJECT.md, and MODELS.md, and run 'hc --skill' once. Inspect this repo, confirm if PROJECT.md or justfile need any adjustments, and let me know you are ready as Orchestrator.";
+const BOOT_PROMPT = "Read ORCHESTRATOR.md, PROJECT.md, and MODELS.md, and run 'hc --skill' once. Inspect this repo and confirm whether PROJECT.md or justfile need adjustments. If the workflow files are not yet committed on the base branch, propose committing them before the first 'just wt-new' (worktrees only see committed files). Then let me know you are ready as Orchestrator.";
+
+// Shell snippets. Every value reaches them as a positional argument ("$1"...), never as script text.
+// Write "$2" to "$1". Existing file: kept unless "$3" = 1 (overwrite); a differing one is first copied to "$1.bak".
+const WRITE_FILE_SH = 'mkdir -p "$(dirname "$1")" || exit 1; '
+  + 'if [ -f "$1" ]; then [ "$3" = 1 ] || exit 0; printf "%s" "$2" | cmp -s - "$1" && exit 0; cp -p "$1" "$1.bak" || exit 1; fi; '
+  + 'printf "%s" "$2" > "$1"';
+// Retire a vendor file only if this wizard wrote it (marker "$2"); it is kept as "$1.bak".
+const RETIRE_FILE_SH = '[ -f "$1" ] && grep -qF "$2" "$1" && mv -f "$1" "$1.bak"; exit 0';
+// Append each missing line ("$2"...) to the ignore file "$1" without touching existing entries.
+const MERGE_GITIGNORE_SH = 'f="$1"; shift; touch "$f" || exit 1; cr=$(printf "\\r"); for l in "$@"; do '
+  + 'grep -qxF -e "$l" -e "$l$cr" "$f" && continue; '
+  + '[ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ] && echo >> "$f"; printf "%s\\n" "$l" >> "$f"; done';
+// Prints "<toplevel>\t<branch>" when "$1" is inside a Git work tree, else nothing.
+// Prints "<root|nested>\t<toplevel>\t<branch>" when "$1" is inside a Git work tree, else nothing.
+// root/nested is decided on physical paths (pwd -P), so symlinked folders (macOS /tmp -> /private/tmp)
+// and case differences on case-insensitive disks (macOS, Windows) don't look like a nested folder.
+const GIT_PROBE_SH = 'cd "$1" 2>/dev/null || exit 0; top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0; '
+  + 'lc() { printf "%s" "$1" | tr "[:upper:]" "[:lower:]"; }; '
+  + 'here=$(pwd -P); root=$(cd "$top" && pwd -P); '
+  + 'if [ "$(lc "$here")" = "$(lc "$root")" ]; then kind=root; else kind=nested; fi; '
+  + 'printf "%s\\t%s\\t%s" "$kind" "$top" "$(git symbolic-ref -q --short HEAD || echo main)"';
+// Prints herdr-core's settings folder as hc itself resolves it: %APPDATA%\herdr-core on Windows,
+// else $XDG_CONFIG_HOME/herdr-core, defaulting to ~/.config/herdr-core (macOS and Linux). "$1": win | unix.
+const CORE_DIR_SH = 'if [ "$1" = win ]; then d=${APPDATA:-}; else d=${XDG_CONFIG_HOME:-}; '
+  + 'case "$d" in /*) ;; *) d="$HOME/.config";; esac; fi; '
+  + '[ -n "$d" ] && printf "%s/herdr-core" "$d" | tr ' + "'\\\\' '/'";
+// New repo: init on "$2" and make a baseline commit of ONLY the files this wizard wrote ("$3"...),
+// so a folder holding secrets or build output never lands in history by accident.
+const GIT_BASELINE_SH = 'cd "$1" || exit 1; b="$2"; shift 2; '
+  + '{ [ -d .git ] || git init -q -b "$b"; } || exit 1; '
+  + 'git rev-parse -q --verify HEAD >/dev/null && exit 0; '
+  + 'git add -- "$@" && git commit -q -m "chore: bootstrap multi-agent workflow"';
+
+// Windows: put Git for Windows' bin/ (sh.exe, needed by the generated justfile) on the *User* PATH.
+// Reads the raw registry value so %VAR% entries and the REG_EXPAND_SZ type survive (the
+// [Environment] Get/Set pair would expand them and rewrite the value as REG_SZ), then nudges
+// running apps to reload the environment.
+const ADD_GIT_SH_TO_USER_PATH_PS = [
+  "$git = (Get-Command git -ErrorAction SilentlyContinue).Source; if (-not $git) { exit 0 }",
+  "$bin = Join-Path (Split-Path (Split-Path $git -Parent) -Parent) 'bin'",
+  "if (-not (Test-Path -LiteralPath (Join-Path $bin 'sh.exe'))) { exit 0 }",
+  "$k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",
+  "try {",
+  "  $raw = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
+  "  $parts = @($raw -split ';' | Where-Object { $_ })",
+  "  if ($parts | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\\') -ieq $bin.TrimEnd('\\') }) { exit 0 }",
+  "  $k.SetValue('Path', (($parts + $bin) -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)",
+  "} finally { $k.Close() }",
+  "[Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', '1', 'User'); [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', $null, 'User')",
+].join("\n");
+
+// Windows passes argv as one command line. An argument without a space or tab goes unquoted, and
+// the MSYS runtime behind Git's sh.exe then splits it on newlines and expands globs in it ("*.lcov"
+// became matching file names). So every argument is sent with one leading space, which forces
+// quoting, and this prologue strips it again before the script runs. Harmless on macOS/Linux.
+const ARGV_PROLOGUE = 'n=$#; while [ "$n" -gt 0 ]; do a=$1; shift; set -- "$@" "${a# }"; n=$((n-1)); done; ';
 
 // Cross-platform POSIX shell locator (native sh on macOS/Linux; Git for Windows bin/sh.exe on Windows).
 let cachedSh = null;
-async function runSh(script, args = []) {
-  const tryExec = (bin) => exec(bin, ["-c", script, "wf", ...args]);
+async function runSh(script, args = [], options = undefined) {
+  const argv = ["-c", ARGV_PROLOGUE + script, "wf", ...args.map((a) => " " + String(a))];
+  const tryExec = (bin) => exec(bin, argv, options);
   if (cachedSh) return tryExec(cachedSh);
   try {
     const r = await tryExec("sh");
@@ -63,7 +120,8 @@ export default class WorkflowStudio extends View {
 
     this.handle = cx.focus_handle();
     const h = home().replace(/\\/g, "/");
-    const active = spaces().find((s) => s.active);
+    // Files are written on this machine, so a remote space's folder is never a target.
+    const active = spaces().find((s) => s.active && !s.machine);
     const initialDir = (active && active.folder && active.folder.replace(/\\/g, "/") !== h)
       ? active.folder
       : `${h}/Desktop/MyProject`;
@@ -155,10 +213,20 @@ export default class WorkflowStudio extends View {
     };
   }
 
-  isWindows() {
+  platform() {
     const plat = appWindow() ? appWindow().platform : null;
-    if (plat) return plat === "windows";
-    return /^[A-Za-z]:[\\/]/.test(home());
+    if (plat) return plat;
+    if (/^[A-Za-z]:[\\/]/.test(home())) return "windows";
+    return /^\/Users\//.test(home()) ? "macos" : "linux";
+  }
+
+  isWindows() {
+    return this.platform() === "windows";
+  }
+
+  // Windows and macOS (APFS/HFS+ defaults) compare paths without regard to case.
+  samePath(a, b) {
+    return this.platform() === "linux" ? a === b : a.toLowerCase() === b.toLowerCase();
   }
 
   close() {
@@ -189,7 +257,7 @@ export default class WorkflowStudio extends View {
       await Promise.all(unique.map(async (k) => {
         try {
           if (k === "claude") {
-            const r = await runSh("claude auth status --json 2>/dev/null");
+            const r = await runSh("claude auth status --json 2>/dev/null", [], { cwd: home() });
             const ok = r.code === 0 && !/"loggedIn"\s*:\s*false/.test(r.stdout);
             this.authState[k] = ok ? "ok" : "needs_login";
           } else if (k === "codex") {
@@ -200,11 +268,11 @@ export default class WorkflowStudio extends View {
               const r = await runSh("codex login status >/dev/null 2>&1");
               this.authState[k] = r.code === 0 ? "ok" : "needs_login";
             }
-          } else if (k === "antigravity" || k === "agy") {
-            const r = await runSh('agy -p "Reply OK" >/dev/null 2>&1');
-            this.authState[k] = r.code === 0 ? "ok" : "needs_login";
-          } else if (k === "gemini") {
-            const r = await runSh('gemini -p "Reply OK" >/dev/null 2>&1');
+          } else if (k === "antigravity" || k === "agy" || k === "gemini") {
+            // A one-shot live prompt (costs a few tokens). Run from home so no project's
+            // GEMINI.md or folder-trust prompt is involved; allow a slow first start.
+            const bin = k === "gemini" ? "gemini" : "agy";
+            const r = await runSh('"$1" -p "Reply OK" >/dev/null 2>&1', [bin], { cwd: home(), timeout: 90000 });
             this.authState[k] = r.code === 0 ? "ok" : "needs_login";
           } else {
             const prog = this.programMap[k];
@@ -237,10 +305,32 @@ export default class WorkflowStudio extends View {
     }
   }
 
+  // Validates the folder field: an absolute local path that is not the home folder or a drive root.
+  // Returns the normalized path (forward slashes, no trailing slash) or throws a user-facing Error.
+  resolveTarget(raw) {
+    const h = home().replace(/\\/g, "/").replace(/\/+$/, "");
+    let p = String(raw || "").trim().replace(/\\/g, "/");
+    if (p === "~" || p.startsWith("~/")) p = h + p.slice(1);
+    p = p.replace(/\/+$/, "");
+    if (!p) throw new Error("Choose a target project folder first.");
+    const absolute = this.isWindows() ? /^[A-Za-z]:\//.test(p) : p.startsWith("/");
+    if (!absolute || /(^|\/)\.\.?(\/|$)/.test(p)) {
+      throw new Error(`Use an absolute folder path without '.' or '..' segments (got '${raw}').`);
+    }
+    if (this.samePath(p, h) || /^(?:[A-Za-z]:)?$/.test(p)) {
+      throw new Error("Pick a project folder, not your home folder or a drive root.");
+    }
+    return p;
+  }
+
   bootstrapProject(cx) {
-    const target = String(this.folder || "").trim();
-    if (!target || this.busy) {
-      if (!target) { this.error = "Choose a target project folder first."; cx.notify(); }
+    if (this.busy) return;
+    let normTarget;
+    try {
+      normTarget = this.resolveTarget(this.folder);
+    } catch (e) {
+      this.error = e.message;
+      cx.notify();
       return;
     }
 
@@ -252,66 +342,80 @@ export default class WorkflowStudio extends View {
     const isWin = this.isWindows();
     const roles = this.activeRoles();
     const herdrTpls = buildHerdrTemplates(roles, this.programMap);
-    const { files: allProjectFiles, obsoleteFiles } = buildProjectFiles({
-      stack: this.stack,
-      rigor: this.rigor,
-      roles,
-      programMap: this.programMap,
-      isWindows: isWin,
-    });
     const overwrite = this.overwrite;
+    const same = (a, b) => this.samePath(a, b);
 
     cx.spawn(async (cx) => {
+      const sh = async (script, args, what) => {
+        const r = await runSh(script, args);
+        if (r.code !== 0) throw new Error(`${what}: ${(r.stderr || r.stdout || "exit " + r.code).trim()}`);
+        return r;
+      };
       try {
-        // 1. On Windows, ensure Git's bin/ (POSIX sh.exe) is on User PATH so Herdr templates work
+        // 1. Inspect the target first: an existing repo keeps its base branch, and a folder nested
+        //    inside another repo is refused (`../wt-<id>` worktrees would land inside that repo).
+        const probe = (await sh(GIT_PROBE_SH, [normTarget], "Inspecting the folder")).stdout;
+        let baseBranch = "main";
+        if (probe) {
+          const [kind, top, branch] = probe.split("\t");
+          if (kind !== "root") {
+            throw new Error(`This folder is inside the Git repository at ${top}. Choose that repository's root, or a folder outside any repository.`);
+          }
+          baseBranch = branch || "main";
+        }
+        const { files: allProjectFiles, obsoleteFiles, gitignore } = buildProjectFiles({
+          stack: this.stack,
+          rigor: this.rigor,
+          roles,
+          programMap: this.programMap,
+          isWindows: isWin,
+          baseBranch,
+        });
+
+        // 2. On Windows, ensure Git's bin/ (POSIX sh.exe) is on the User PATH for the generated justfile.
         if (isWin) {
-          await exec("powershell.exe", [
-            "-NoProfile", "-Command",
-            "$gitCmd = (Get-Command git -ErrorAction SilentlyContinue).Source; if ($gitCmd) { $gitBin = Join-Path (Split-Path (Split-Path $gitCmd -Parent) -Parent) 'bin'; if (Test-Path (Join-Path $gitBin 'sh.exe')) { $up = [Environment]::GetEnvironmentVariable('Path','User'); if ($up -notlike \"*$gitBin*\") { [Environment]::SetEnvironmentVariable('Path', \"$up;$gitBin\", 'User') } } }",
-          ]).catch(() => null);
+          await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ADD_GIT_SH_TO_USER_PATH_PS]).catch(() => null);
         }
 
-        // 2. Write BOM-free Herdr Core templates + config.toml
+        // 3. Herdr Core templates (global to herdr-core) + config.toml. A differing template is kept as *.bak.
         const h = home().replace(/\\/g, "/");
-        const coreDir = isWin ? `${h}/AppData/Roaming/herdr-core` : `${h}/.config/herdr-core`;
-        const tplDir = `${coreDir}/templates`;
+        const coreDir = (await runSh(CORE_DIR_SH, [isWin ? "win" : "unix"]).catch(() => null))?.stdout?.trim()
+          || (isWin ? `${h}/AppData/Roaming/herdr-core` : `${h}/.config/herdr-core`);
         for (const [name, content] of Object.entries(herdrTpls)) {
-          const r = await runSh('mkdir -p "$1" && printf "%s" "$3" > "$1/$2"', [tplDir, name, content]);
-          if (r.code !== 0) throw new Error(r.stderr || `Failed writing template ${name}`);
+          await sh(WRITE_FILE_SH, [`${coreDir}/templates/${name}`, content, "1"], `Writing template ${name}`);
         }
-        await runSh('mkdir -p "$1" && { [ -f "$1/config.toml" ] || printf "%s\\n" "draft_wait = 5" "restore_screen = true" > "$1/config.toml"; }', [coreDir]);
+        await sh(WRITE_FILE_SH, [`${coreDir}/config.toml`, "draft_wait = 5\nrestore_screen = true\n", "0"], "Writing herdr-core config.toml");
+        // Confirm hc reads the folder we wrote (it is the one that launches workers).
+        const wantLead = (/^command: (.*)$/m.exec(herdrTpls["lead.md"]) || [])[1];
+        const seen = await hc(["templates", "--json"]).then((r) => JSON.parse(r.stdout)).catch(() => null);
+        const seenLead = seen && Array.isArray(seen.templates) ? seen.templates.find((x) => x.name === "lead") : null;
+        const templateWarning = seenLead && seenLead.command === wantLead ? ""
+          : ` · Check 'hc templates': templates were written to ${coreDir}/templates`;
 
-        // 3. Write project workflow files into target folder
-        const normTarget = target.replace(/\\/g, "/").replace(/\/+$/, "");
+        // 4. Project workflow files. Existing files are kept unless Overwrite is on; then a differing
+        //    file is backed up to *.bak first, and only vendor files this wizard wrote are retired.
         for (const [relPath, content] of Object.entries(allProjectFiles)) {
-          const fullPath = `${normTarget}/${relPath}`;
-          const script = overwrite
-            ? 'mkdir -p "$(dirname "$1")" && printf "%s" "$2" > "$1"'
-            : 'mkdir -p "$(dirname "$1")" && { [ -f "$1" ] || printf "%s" "$2" > "$1"; }';
-          const r = await runSh(script, [fullPath, content]);
-          if (r.code !== 0) throw new Error(r.stderr || `Failed writing ${relPath}`);
+          await sh(WRITE_FILE_SH, [`${normTarget}/${relPath}`, content, overwrite ? "1" : "0"], `Writing ${relPath}`);
         }
-        if (overwrite && obsoleteFiles.length > 0) {
+        if (overwrite) {
           for (const rel of obsoleteFiles) {
-            await runSh('rm -f "$1"', [`${normTarget}/${rel}`]).catch(() => null);
+            await runSh(RETIRE_FILE_SH, [`${normTarget}/${rel}`, GENERATED_MARKER]).catch(() => null);
           }
         }
+        await sh(MERGE_GITIGNORE_SH, [`${normTarget}/.gitignore`, ...gitignore], "Updating .gitignore");
+        await sh(WRITE_FILE_SH, [`${normTarget}/.tasks/STATUS.md`, STATUS_LEDGER_MD, "0"], "Writing .tasks/STATUS.md");
 
-        await runSh('mkdir -p "$1/.tasks" && { [ -f "$1/.tasks/STATUS.md" ] || printf "%s" "$2" > "$1/.tasks/STATUS.md"; }', [normTarget, STATUS_LEDGER_MD]);
-
-        // 4. Initialize Git baseline on main so `git worktree add` works immediately
+        // 5. Git baseline so `git worktree add` works at once (new or empty repos only).
         this.busyText = "Initializing Git baseline…";
         cx.notify();
-        const gitInit = await runSh(
-          'cd "$1" && { [ -d .git ] || git init -b main; } && { git rev-parse --verify HEAD >/dev/null 2>&1 || { git add . && git commit -m "chore: bootstrap multi-agent workflow"; }; }',
-          [normTarget]
-        );
-        if (gitInit.code !== 0) throw new Error(gitInit.stderr || "Git baseline initialization failed");
+        await sh(GIT_BASELINE_SH, [normTarget, baseBranch, ...Object.keys(allProjectFiles), ".gitignore"], "Git baseline");
 
-        // 5. Open or focus Space in Herdr with the chosen `lead` Orchestrator!
+        // 6. Open or focus the Space (local spaces only) with the chosen `lead` Orchestrator.
+        const target = normTarget;
         const leaf = normTarget.split("/").filter(Boolean).pop() || "project";
         const spaceName = leaf.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
-        const existing = spaces().find((sp) => sp.folder.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() === normTarget.toLowerCase() || sp.name.toLowerCase() === spaceName);
+        const existing = spaces().find((sp) => !sp.machine && sp.folder
+          && same(sp.folder.replace(/\\/g, "/").replace(/\/+$/, ""), normTarget));
         const leadProg = this.programMap[roles.lead];
         const leadArgv = leadArgvForAgent(roles.lead, leadProg ? leadProg.run : null);
 
@@ -327,8 +431,8 @@ export default class WorkflowStudio extends View {
         const workerName = (workerProg && workerProg.name) ? workerProg.name : roles.t2;
         notify({
           title: `Space '${spaceName}' launched`,
-          body: `Lead: ${leadName} · Workers: ${workerName} · ${this.stack.toUpperCase()} (${this.rigor})`,
-          level: "success",
+          body: `Lead: ${leadName} · Workers: ${workerName} · ${this.stack.toUpperCase()} (${this.rigor})${templateWarning}`,
+          level: templateWarning ? "warning" : "success",
         });
         this.busy = false;
         this.close();
@@ -417,7 +521,7 @@ export default class WorkflowStudio extends View {
     const s = S();
     const roles = this.activeRoles();
     const uniqueAgents = [...new Set([roles.lead, roles.t1, roles.t2, roles.t3])];
-    const activeSp = spaces().find((sp) => sp.active);
+    const activeSp = spaces().find((sp) => sp.active && !sp.machine);
     const section = (label) => div().text_size(s.section).font_semibold().text_color(t.muted).child(label);
 
     return v_flex().id("workflow-studio-root").track_focus(this.handle).size_full().min_h(0).bg(t.popover).text_color(t.foreground).text_size(s.body)
@@ -426,7 +530,7 @@ export default class WorkflowStudio extends View {
       })
       // Header
       .child(h_flex().h(52).px(18).gap(10).flex_none().items_center().border_b(1).border_color(t.border)
-        .child(svg("mods/workflow-studio/mark.svg").size(18).flex_none().text_color(t.accent))
+        .child(image("mods/workflow-studio/logo.svg").w(28).h(28).flex_none())
         .child(v_flex().flex_1().min_w(0).gap(1)
           .child(div().text_size(s.title).font_semibold().child("Workflow Studio"))
           .child(div().text_size(s.small).text_color(t.muted).child(
@@ -539,7 +643,7 @@ export default class WorkflowStudio extends View {
       // Footer
       .child(h_flex().h(52).px(18).gap(10).flex_none().items_center().border_t(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().text_size(s.small).text_color(this.busy ? t.working : t.muted)
-          .child(this.busy ? this.busyText : "Open anytime via top-bar 'workflow' button or Ctrl+Shift+P → Workflow Studio"))
+          .child(this.busy ? this.busyText : `Open anytime via top-bar 'workflow' button or ${this.platform() === "macos" ? "Cmd" : "Ctrl"}+Shift+P → Workflow Studio`))
         .child(secondaryBtn("cancel-btn", "Cancel", t, () => this.close()))
         .child(primaryBtn("create-btn", this.busy ? "Launching…" : "Launch Project in Herdr", t, !this.busy, (_e, cx) => this.bootstrapProject(cx))));
   }

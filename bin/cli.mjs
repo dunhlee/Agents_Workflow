@@ -31,19 +31,34 @@ if (!herdrBin) {
   process.exit(1);
 }
 
-// On Windows, ensure Git for Windows' bin/sh.exe is on User PATH for Herdr templates
+// On Windows, ensure Git for Windows' bin/ (sh.exe, used by the generated justfile) is on the User PATH.
+// The directory is passed through an environment variable, never spliced into the script text, and the
+// raw registry value is edited so %VAR% entries and the REG_EXPAND_SZ type survive.
+const ADD_TO_USER_PATH_PS = [
+  "$bin = $env:WF_GIT_BIN",
+  "$k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",
+  "try {",
+  "  $raw = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
+  "  $parts = @($raw -split ';' | Where-Object { $_ })",
+  "  if ($parts | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\\') -ieq $bin.TrimEnd('\\') }) { exit 0 }",
+  "  $k.SetValue('Path', (($parts + $bin) -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)",
+  "} finally { $k.Close() }",
+  "[Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', '1', 'User'); [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', $null, 'User')",
+].join("\n");
+
 if (process.platform === "win32" && !which("sh")) {
   const gitBinPath = which("git");
   if (gitBinPath) {
     const gitBinDir = path.join(path.dirname(path.dirname(gitBinPath)), "bin");
     if (fs.existsSync(path.join(gitBinDir, "sh.exe"))) {
       try {
-        execFileSync("powershell.exe", [
-          "-NoProfile", "-Command",
-          `$u = [Environment]::GetEnvironmentVariable('Path','User'); if ($u -notlike '*${gitBinDir}*') { [Environment]::SetEnvironmentVariable('Path', "$u;${gitBinDir}", 'User') }`,
-        ], { stdio: "ignore" });
+        execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ADD_TO_USER_PATH_PS], {
+          stdio: "ignore",
+          env: { ...process.env, WF_GIT_BIN: gitBinDir },
+        });
+        console.log(`[OK] Added ${gitBinDir} (POSIX sh) to your User PATH`);
       } catch {
-        // Non-fatal
+        console.warn(`[!] Could not add ${gitBinDir} to your User PATH; add it yourself so 'just' can find sh.exe`);
       }
     }
   }
