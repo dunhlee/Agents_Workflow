@@ -66,7 +66,7 @@ try {
         New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
         $tarPath = Join-Path $tempDir "repo.tar.gz"
         # A bare ref accepts a branch, a tag or a commit SHA, so installs can be pinned:
-        #   $env:WORKFLOW_STUDIO_REF = 'v0.1.0'
+        #   $env:WORKFLOW_STUDIO_REF = 'v0.1.1'
         if ($RepoSlug -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $RepoRef -notmatch '^[A-Za-z0-9_./-]+$') {
             throw "Invalid WORKFLOW_STUDIO_REPO ('$RepoSlug') or WORKFLOW_STUDIO_REF ('$RepoRef')."
         }

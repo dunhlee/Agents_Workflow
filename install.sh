@@ -31,7 +31,7 @@ else
       ;;
   esac
   # A bare ref accepts a branch, a tag or a commit SHA, so installs can be pinned:
-  #   curl -fsSL .../install.sh | WORKFLOW_STUDIO_REF=v0.1.0 sh
+  #   curl -fsSL .../install.sh | WORKFLOW_STUDIO_REF=v0.1.1 sh
   case "$REPO_SLUG" in
     */*/*|/*|*/|*[!A-Za-z0-9_./-]*) echo "Error: invalid WORKFLOW_STUDIO_REPO '$REPO_SLUG'" >&2; exit 1 ;;
     */*) ;;
