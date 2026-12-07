@@ -1,6 +1,7 @@
 // Dynamic LLM-agnostic role protocol builders that reflect the user's exact chosen Orchestrator & Worker agents.
 
-export function buildOrchestratorMd(leadLabel, workerSummary) {
+// `base` is the repository's base branch, as the wizard detected it (also in PROJECT.md and justfile).
+export function buildOrchestratorMd(leadLabel, workerSummary, base = "main") {
   return [
     "# ORCHESTRATOR.md — Orchestrator Protocol",
     "",
@@ -27,7 +28,7 @@ export function buildOrchestratorMd(leadLabel, workerSummary) {
     "### 1. Spec & Wave Decomposition (DAG)",
     "- Decompose the Architect's goal into atomic tasks matching the **Task Size Target** in `PROJECT.md`.",
     "- Organize multi-task work into **dependency waves**: all tasks in the same parallel wave **must have strictly disjoint `Files in scope`**.",
-    "- **Upfront shared wiring:** Commit shared glue changes (`Shared Wiring Files` in `PROJECT.md`, such as module exports or approved dependency additions) on `main` *before* branching parallel worktrees so workers never merge-conflict.",
+    "- **Upfront shared wiring:** Commit shared glue changes (`Shared Wiring Files` in `PROJECT.md`, such as module exports or approved dependency additions) on `" + base + "` *before* branching parallel worktrees so workers never merge-conflict.",
     "- **Checkpoint:** Respect **Approval Checkpoints** in `PROJECT.md` before spawning workers.",
     "",
     "### 2. Worktree & Contract Commit",
@@ -50,14 +51,14 @@ export function buildOrchestratorMd(leadLabel, workerSummary) {
     "When a worker reports `done` (or hits its circuit breaker):",
     "1. **Rebase first:** Run `just wt-sync <task-id>` so every later check sees the code that will actually merge.",
     "2. **Run the Orchestrator gate** configured in `PROJECT.md` on the rebased branch (`just verify-strict` in `Strict`, `just cov` in `Standard`, `just check` in `Rapid`).",
-    "3. **Scope check:** `git diff --name-only <base>...feat/<task-id>` must list only `Files in scope` (plus `.tasks/<task-id>.md` and new test files); anything else is a finding.",
+    "3. **Scope check:** `git diff --name-only " + base + "...feat/<task-id>` must list only `Files in scope` (plus `.tasks/<task-id>.md` and new test files); anything else is a finding.",
     "4. **Mitigate self-review bias:** Re-check the implementation and contract tests against the *original Architect prompt*. For `Strict` work, consider a reviewer on a different model.",
     "5. **Triage untestable lines / equivalent mutants:** Verify claims critically before granting any skip annotation or `allow_escapes=true` run, and record why.",
     "6. **Circuit-breaker diagnosis:** Check whether the spec, contract signature, or gate is flawed before escalating to `impl-t3`.",
     "",
     "### 5. Handoff, Merge & Telemetry",
     "- Present a concise summary to the Architect: what changed, files touched, verification proof, and trade-offs.",
-    "- Upon merge approval: merge `feat/<task-id>` into `main`, clean up Herdr (`hc kill impl-<task-id>; hc rm impl-<task-id>`), run `just wt-clean <task-id>`, and log telemetry in `.tasks/STATUS.md`.",
+    "- Upon merge approval: merge `feat/<task-id>` into `" + base + "`, clean up Herdr (`hc kill impl-<task-id>; hc rm impl-<task-id>`), run `just wt-clean <task-id>`, and log telemetry in `.tasks/STATUS.md`.",
     "",
     "---",
     "",

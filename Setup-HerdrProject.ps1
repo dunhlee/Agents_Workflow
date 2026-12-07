@@ -345,13 +345,36 @@ if (-not (Test-Path $ProjectPath)) {
 $ResolvedProject = (Resolve-Path $ProjectPath).Path
 $NormalizedTemplateRoot = (Resolve-Path $TemplateRoot).Path
 
+# Same guards as the Workflow Studio mod: never the home folder or a drive root, and never a folder
+# nested inside another Git repository (`../wt-<id>` worktrees would land inside that repository).
+$trimmedProject = $ResolvedProject.TrimEnd('\')
+if ($trimmedProject -ieq $HOME.TrimEnd('\') -or $trimmedProject -match '^[A-Za-z]:$') {
+    throw "Pick a project folder, not your home folder or a drive root ($ResolvedProject)."
+}
+$topRes = Invoke-Native -WorkingDirectory $ResolvedProject { git rev-parse --show-toplevel }
+if ($topRes.Success -and $topRes.Output) {
+    $top = (Resolve-Path -LiteralPath ($topRes.Output -split "`r?`n")[0].Trim()).Path.TrimEnd('\')
+    if ($top -ine $trimmedProject) {
+        throw "This folder is inside the Git repository at $top. Choose that repository's root, or a folder outside any repository."
+    }
+}
+
 if ($ResolvedProject -ne $NormalizedTemplateRoot) {
     $baseFiles = @("ORCHESTRATOR.md", "IMPLEMENTER.md", "PROJECT.md", "justfile", ".gitignore")
     foreach ($f in $baseFiles) {
         $src = Join-Path $NormalizedTemplateRoot $f
         $dst = Join-Path $ResolvedProject $f
         if ($OverwriteWorkflow -or -not (Test-Path $dst)) {
-            Copy-Item $src $dst -Force
+            if ($f -eq "justfile") {
+                # The recipes after the marker (herdr-setup, project-init, gui) run this repo's own scripts,
+                # which a project does not have.
+                $jf = [System.IO.File]::ReadAllText($src, [System.Text.Encoding]::UTF8)
+                $cut = $jf.IndexOf("# ---- Workflow Studio repo only")
+                if ($cut -ge 0) { $jf = $jf.Substring(0, $cut).TrimEnd() + "`n" }
+                [System.IO.File]::WriteAllText($dst, $jf, $utf8NoBom)
+            } else {
+                Copy-Item $src $dst -Force
+            }
             Write-Ok "Copied $f -> $ResolvedProject"
         } else {
             Write-Host "  [-] Kept existing $f" -ForegroundColor DarkGray

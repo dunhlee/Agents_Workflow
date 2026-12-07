@@ -218,7 +218,13 @@ function auditRecipe(s) {
     "        fi",
     "    fi",
     "    # B. Tests are never deleted or skipped after the contract (or, without one, the merge-base).",
-    "    ref=${csha:-$mb}",
+    "    #    After `just wt-sync` rebases the branch, the tag still names the pre-rebase commit, so compare",
+    "    #    with the contract commit as it now sits on this branch; base-branch test changes then stay out.",
+    "    ref=$mb",
+    "    if [ -n \"$csha\" ]; then",
+    "        if git merge-base --is-ancestor \"$csha\" HEAD; then ref=$csha",
+    "        else onb=$(git log --reverse --format=%H --grep='^contract:' \"$mb..HEAD\" | head -n 1); ref=${onb:-$mb}; fi",
+    "    fi",
     "    gone=$(git diff --name-only --no-ext-diff --diff-filter=D \"$ref\" -- {{test_paths}})",
     "    if [ -n \"$gone\" ]; then echo \"audit: tests deleted: $gone\" >&2; fail=1; fi",
     "    if [ -n '{{skip_regex}}' ]; then",
@@ -278,7 +284,7 @@ function gitignoreLines(s) {
 
 // Builds a vendor-specific entrypoint file (e.g., CLAUDE.md or GEMINI.md) tailored to the exact role(s)
 // that vendor fills in this project!
-function buildVendorEntrypointMd(fileName, vendorLabel, isLead, isWorker) {
+function buildVendorEntrypointMd(fileName, vendorLabel, isLead, isWorker, base = "main") {
   if (isLead && !isWorker) {
     return [
       "# " + fileName + " — " + vendorLabel + " (Orchestrator)",
@@ -309,7 +315,7 @@ function buildVendorEntrypointMd(fileName, vendorLabel, isLead, isWorker) {
     "",
     "Select your active protocol from your current workspace:",
     "1. **Task worktree (`wt-*` / branch `feat/*` / `.tasks/<task-id>.md` assigned):** You are an **Implementer** -> follow **`IMPLEMENTER.md`** and **`PROJECT.md`**.",
-    "2. **Base branch (`main` / launched as `lead`):** You are the **Orchestrator** -> follow **`ORCHESTRATOR.md`**, **`PROJECT.md`**, and **`MODELS.md`**.",
+    "2. **Base branch (`" + base + "` / launched as `lead`):** You are the **Orchestrator** -> follow **`ORCHESTRATOR.md`**, **`PROJECT.md`**, and **`MODELS.md`**.",
     "",
   ].join("\n");
 }
@@ -450,12 +456,12 @@ export function buildProjectFiles({ stack, rigor, roles, programMap = {}, isWind
     "",
     "Select your active protocol:",
     "1. **Implementer (`impl-t1` / `impl-t2` / `impl-t3`):** If your prompt assigns `.tasks/<task-id>.md` OR your working directory is a `wt-*` worktree (`feat/*` branch), follow **`IMPLEMENTER.md`** and **`PROJECT.md`** strictly.",
-    "2. **Orchestrator (`lead`):** If you are on `main` or launched as `lead` to coordinate with the Human Architect, follow **`ORCHESTRATOR.md`**, **`PROJECT.md`**, and **`MODELS.md`**.",
+    "2. **Orchestrator (`lead`):** If you are on `" + base + "` or launched as `lead` to coordinate with the Human Architect, follow **`ORCHESTRATOR.md`**, **`PROJECT.md`**, and **`MODELS.md`**.",
     "",
   ].join("\n");
 
   const files = {
-    "ORCHESTRATOR.md": mdMarker(buildOrchestratorMd(leadLabel, workerSummary)),
+    "ORCHESTRATOR.md": mdMarker(buildOrchestratorMd(leadLabel, workerSummary, base)),
     "IMPLEMENTER.md": mdMarker(buildImplementerMd(leadLabel, workerSummary)),
     "PROJECT.md": mdMarker(projectMd),
     "MODELS.md": mdMarker(modelsMd),
@@ -468,7 +474,7 @@ export function buildProjectFiles({ stack, rigor, roles, programMap = {}, isWind
   const isClaudeLead = leadKey === "claude";
   const isClaudeWorker = uniqueWorkers.includes("claude");
   if (isClaudeLead || isClaudeWorker) {
-    files["CLAUDE.md"] = mdMarker(buildVendorEntrypointMd("CLAUDE.md", "Claude Code", isClaudeLead, isClaudeWorker));
+    files["CLAUDE.md"] = mdMarker(buildVendorEntrypointMd("CLAUDE.md", "Claude Code", isClaudeLead, isClaudeWorker, base));
     files[".claude/settings.json"] = JSON.stringify(CLAUDE_SETTINGS, null, 2) + "\n";
   }
 
@@ -477,13 +483,13 @@ export function buildProjectFiles({ stack, rigor, roles, programMap = {}, isWind
   const isGemWorker = uniqueWorkers.some(isGemKey);
   if (isGemLead || isGemWorker) {
     const gemLabel = (leadKey === "gemini" || uniqueWorkers.includes("gemini")) ? "Gemini CLI" : "Antigravity (Gemini)";
-    files["GEMINI.md"] = mdMarker(buildVendorEntrypointMd("GEMINI.md", gemLabel, isGemLead, isGemWorker));
+    files["GEMINI.md"] = mdMarker(buildVendorEntrypointMd("GEMINI.md", gemLabel, isGemLead, isGemWorker, base));
   }
 
   const isCopilotLead = leadKey === "copilot";
   const isCopilotWorker = uniqueWorkers.includes("copilot");
   if (isCopilotLead || isCopilotWorker) {
-    files[".github/copilot-instructions.md"] = mdMarker(buildVendorEntrypointMd("copilot-instructions.md", "GitHub Copilot", isCopilotLead, isCopilotWorker));
+    files[".github/copilot-instructions.md"] = mdMarker(buildVendorEntrypointMd("copilot-instructions.md", "GitHub Copilot", isCopilotLead, isCopilotWorker, base));
   }
 
   const isCodexLead = leadKey === "codex";

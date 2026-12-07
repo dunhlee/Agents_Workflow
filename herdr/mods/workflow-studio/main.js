@@ -48,7 +48,7 @@ const GIT_BASELINE_SH = 'cd "$1" || exit 1; b="$2"; shift 2; '
 
 // Updates. Releases are this repo's vX.Y.Z tags; MOD_VERSION must equal package.json's "version"
 // and the tag it ships in. Nothing reaches the network until the person clicks "Check for updates".
-const MOD_VERSION = "0.1.3";
+const MOD_VERSION = "0.1.4";
 const UPDATE_REPO = "dunhlee/Agents_Workflow";
 const RELEASE_TAG_RE = /^v(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/;
 
@@ -359,9 +359,15 @@ export default class WorkflowStudio extends View {
     this.close();
   }
 
+  // Runs in an explicit shell: the tab's default shell may be Windows PowerShell 5.1, which rejects `&&`
+  // and, under the default execution policy, refuses npm's npm.ps1 wrapper.
   openInstallTab(agentKey) {
     if (agentKey === "codex") {
-      run("tab.new", { name: "install-codex", task: "npm install -g @openai/codex && codex login" });
+      const argv = this.isWindows()
+        ? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
+          psEncodedCommand("npm install -g @openai/codex; if ($LASTEXITCODE -eq 0) { codex login }")]
+        : ["sh", "-c", "npm install -g @openai/codex && codex login"];
+      run("tab.new", { name: "install-codex", argv });
       this.close();
     }
   }

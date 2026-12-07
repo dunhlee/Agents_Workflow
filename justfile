@@ -41,7 +41,18 @@ audit:
         }
     }
     # B. Tests in tests/ are never weakened, deleted or #[ignore]d after the contract (or the merge-base).
-    $ref = if ($contractSha) { $contractSha } else { $mb }
+    #    After `just wt-sync` rebases the branch, the tag still names the pre-rebase commit, so compare with
+    #    the contract commit as it now sits on this branch; base-branch test changes then stay out.
+    $ref = $mb
+    if ($contractSha) {
+        git merge-base --is-ancestor $contractSha HEAD
+        if ($LASTEXITCODE -eq 0) {
+            $ref = $contractSha
+        } else {
+            $onBranch = "$(git log --reverse --format=%H --grep='^contract:' "$mb..HEAD" | Select-Object -First 1)".Trim()
+            if ($onBranch) { $ref = $onBranch }
+        }
+    }
     if (Test-Path "tests") {
         $testDiff = git diff --no-ext-diff --unified=0 $ref -- tests/
         $tampered = $testDiff | Where-Object { $_ -match '^-[^-]' -or $_ -match '^\+.*#\[ignore' }
@@ -168,6 +179,8 @@ wt-clean $id:
     $ErrorActionPreference = "Continue"
     git tag -d "contract/$id" 2>&1 | Out-Null
     exit 0
+
+# ---- Workflow Studio repo only: Setup-HerdrProject.ps1 leaves this line and everything below out of projects ----
 
 # Install Herdr templates (`impl-t1`, `impl-t2`, `impl-t3`) and default config into %APPDATA%\herdr-core
 [windows]
