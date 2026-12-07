@@ -8,7 +8,7 @@ import {
 } from "herdr";
 import {
   STACKS, RIGORS, workerTierHint, commandForAgent, leadArgvForAgent,
-  buildHerdrTemplates, buildProjectFiles, GENERATED_MARKER,
+  buildHerdrTemplates, buildProjectFiles, GENERATED_MARKER, templatePrefix, templateNames,
   GATE_TOOLS, JUST_MIN_VERSION, gateTools, toolInstallScript,
 } from "./templates.js";
 import { STATUS_LEDGER_MD } from "./protocols.js";
@@ -54,6 +54,10 @@ const GIT_BASELINE_SH = 'cd "$1" || exit 1; b="$2"; shift 2; '
 const TOOL_PROBE_SH = 'for b in "$@"; do if command -v "$b" >/dev/null 2>&1; then printf "%s\\t1\\n" "$b"; '
   + 'else printf "%s\\t0\\n" "$b"; fi; done; '
   + 'printf "just-version\\t%s\\n" "$(just --version 2>/dev/null | head -n 1)"';
+
+// Exit 3 when the existing file "$1" does not mention "$2" (a project generated before per-project
+// template names still dispatches to the shared ones), else 0.
+const MENTIONS_SH = '[ -f "$1" ] || exit 0; grep -qF -e "$2" "$1" && exit 0; exit 3';
 
 // Prints the name of each stack marker file ("$2"...) found directly in folder "$1", one per line.
 // A folder that does not exist yet prints nothing.
@@ -594,7 +598,10 @@ export default class WorkflowStudio extends View {
 
     const isWin = this.isWindows();
     const roles = this.activeRoles();
-    const herdrTpls = buildHerdrTemplates(roles, this.programMap);
+    // This project's own template names: Herdr's template folder is shared by every project.
+    const tplNames = templateNames(templatePrefix(normTarget, this.platform() !== "linux"));
+    const folderLabel = (normTarget.split("/").filter(Boolean).pop() || "").replace(/[^A-Za-z0-9 ._-]+/g, "-");
+    const herdrTpls = buildHerdrTemplates(roles, this.programMap, tplNames, folderLabel);
     const overwrite = this.overwrite;
     const same = (a, b) => this.samePath(a, b);
 
@@ -623,6 +630,7 @@ export default class WorkflowStudio extends View {
           programMap: this.programMap,
           isWindows: isWin,
           baseBranch,
+          templates: tplNames,
         });
 
         // 2. On Windows, ensure Git's bin/ (POSIX sh.exe) is on the User PATH for the generated justfile.
@@ -630,7 +638,8 @@ export default class WorkflowStudio extends View {
           await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ADD_GIT_SH_TO_USER_PATH_PS]).catch(() => null);
         }
 
-        // 3. Herdr Core templates (global to herdr-core) + config.toml. A differing template is kept as *.bak.
+        // 3. This project's Herdr Core templates + config.toml. A differing template is kept as *.bak.
+        //    The shared pre-0.1.7 ones (lead, impl-t1..t3) are left alone: older projects dispatch to them.
         const h = home().replace(/\\/g, "/");
         const coreDir = (await runSh(CORE_DIR_SH, [isWin ? "win" : "unix"]).catch(() => null))?.stdout?.trim()
           || (isWin ? `${h}/AppData/Roaming/herdr-core` : `${h}/.config/herdr-core`);
@@ -639,9 +648,9 @@ export default class WorkflowStudio extends View {
         }
         await sh(WRITE_FILE_SH, [`${coreDir}/config.toml`, "draft_wait = 5\nrestore_screen = true\n", "0"], "Writing herdr-core config.toml");
         // Confirm hc reads the folder we wrote (it is the one that launches workers).
-        const wantLead = (/^command: (.*)$/m.exec(herdrTpls["lead.md"]) || [])[1];
+        const wantLead = (/^command: (.*)$/m.exec(herdrTpls[tplNames.lead + ".md"]) || [])[1];
         const seen = await hc(["templates", "--json"]).then((r) => JSON.parse(r.stdout)).catch(() => null);
-        const seenLead = seen && Array.isArray(seen.templates) ? seen.templates.find((x) => x.name === "lead") : null;
+        const seenLead = seen && Array.isArray(seen.templates) ? seen.templates.find((x) => x.name === tplNames.lead) : null;
         const templateWarning = seenLead && seenLead.command === wantLead ? ""
           : ` · Check 'hc templates': templates were written to ${coreDir}/templates`;
 
@@ -657,6 +666,10 @@ export default class WorkflowStudio extends View {
         }
         await sh(MERGE_GITIGNORE_SH, [`${normTarget}/.gitignore`, ...gitignore], "Updating .gitignore");
         await sh(WRITE_FILE_SH, [`${normTarget}/.tasks/STATUS.md`, STATUS_LEDGER_MD, "0"], "Writing .tasks/STATUS.md");
+        // Kept (not overwritten) protocol files from before per-project templates still name the shared ones.
+        const stale = !overwrite
+          && (await runSh(MENTIONS_SH, [`${normTarget}/ORCHESTRATOR.md`, tplNames.t2]).catch(() => null))?.code === 3;
+        const staleWarning = stale ? " · Turn on Overwrite and relaunch: this project's ORCHESTRATOR.md still dispatches to the shared impl-t* templates" : "";
 
         // 5. Git baseline so `git worktree add` works at once (new or empty repos only).
         this.busyText = "Initializing Git baseline…";
@@ -686,8 +699,8 @@ export default class WorkflowStudio extends View {
         const toolWarning = missing.length ? ` · Gates need: ${missing.join(", ")}` : "";
         notify({
           title: `Space '${spaceName}' launched`,
-          body: `Lead: ${leadName} · Workers: ${workerName} · ${this.stack.toUpperCase()} (${this.rigor})${templateWarning}${toolWarning}`,
-          level: templateWarning || toolWarning ? "warning" : "success",
+          body: `Lead: ${leadName} · Workers: ${workerName} · ${this.stack.toUpperCase()} (${this.rigor}) · Templates: ${tplNames.lead.replace(/-lead$/, "")}-*${templateWarning}${staleWarning}${toolWarning}`,
+          level: templateWarning || staleWarning || toolWarning ? "warning" : "success",
         });
         this.busy = false;
         this.close();

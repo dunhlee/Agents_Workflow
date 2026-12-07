@@ -1,7 +1,8 @@
 // Dynamic LLM-agnostic role protocol builders that reflect the user's exact chosen Orchestrator & Worker agents.
 
 // `base` is the repository's base branch, as the wizard detected it (also in PROJECT.md and justfile).
-export function buildOrchestratorMd(leadLabel, workerSummary, base = "main") {
+// `tn`: this project's hc template names per role ({ lead, t1, t2, t3 }; see templateNames).
+export function buildOrchestratorMd(leadLabel, workerSummary, base = "main", tn = { lead: "lead", t1: "impl-t1", t2: "impl-t2", t3: "impl-t3" }) {
   return [
     "# ORCHESTRATOR.md — Orchestrator Protocol",
     "",
@@ -39,9 +40,9 @@ export function buildOrchestratorMd(leadLabel, workerSummary, base = "main") {
     "",
     "### 3. Dispatch Workers via Herdr (`hc`)",
     "- Run `hc --skill` once if unfamiliar with `hc` semantics. Never poll or sleep; use `hc wait`.",
-    "- Spawn a **fresh** Implementer terminal per task in `../wt-<task-id>` using the tier template from `MODELS.md` (`impl-t1`, `impl-t2`, or `impl-t3`):",
+    "- Spawn a **fresh** Implementer terminal per task in `../wt-<task-id>` using this project's tier template from `MODELS.md` (`" + tn.t1 + "`, `" + tn.t2 + "`, or `" + tn.t3 + "`; run `hc templates` to list them):",
     "  ```sh",
-    '  hc run --bg --name impl-<task-id> --cwd ../wt-<task-id> impl-t2 "Implement .tasks/<task-id>.md. Report with hc send $HC_TERMINAL_ID when done or blocked."',
+    '  hc run --bg --name impl-<task-id> --cwd ../wt-<task-id> ' + tn.t2 + ' "Implement .tasks/<task-id>.md. Report with hc send $HC_TERMINAL_ID when done or blocked."',
     "  ```",
     "  *(In PowerShell, use `$env:HC_TERMINAL_ID`. If `HC_TERMINAL_ID` is unset, omit `hc send`, wait with `hc wait impl-<task-id>`, and read via `hc read --lines 60 impl-<task-id>`.)*",
     "- For parallel waves, await completion with `hc wait --children all` (or `any`). If a child enters `blocked` status (e.g., folder trust prompt), inspect with `hc read impl-<task-id>` and ask the Architect. Never answer a worker's permission or trust prompt yourself (`hc keys`); the Architect does that in Herdr.",
@@ -54,7 +55,7 @@ export function buildOrchestratorMd(leadLabel, workerSummary, base = "main") {
     "3. **Scope check:** `git diff --name-only " + base + "...feat/<task-id>` must list only `Files in scope` (plus `.tasks/<task-id>.md` and new test files); anything else is a finding.",
     "4. **Mitigate self-review bias:** Re-check the implementation and contract tests against the *original Architect prompt*. For `Strict` work, consider a reviewer on a different model.",
     "5. **Triage untestable lines / equivalent mutants:** Verify claims critically before granting any skip annotation or `allow_escapes=true` run, and record why.",
-    "6. **Circuit-breaker diagnosis:** Check whether the spec, contract signature, or gate is flawed before escalating to `impl-t3`.",
+    "6. **Circuit-breaker diagnosis:** Check whether the spec, contract signature, or gate is flawed before escalating to Tier 3 (`" + tn.t3 + "`).",
     "",
     "### 5. Handoff, Merge & Telemetry",
     "- Present a concise summary to the Architect: what changed, files touched, verification proof, and trade-offs.",
@@ -68,7 +69,7 @@ export function buildOrchestratorMd(leadLabel, workerSummary, base = "main") {
     "# Task: <task-id>",
     "- **Role:** Implementer (follow `IMPLEMENTER.md`)",
     "- **Wave / Dependencies:** Wave 1 (none)",
-    "- **Tier / Effort:** Tier 1 (`impl-t1`) | Tier 2 (`impl-t2`) | Tier 3 (`impl-t3`)",
+    "- **Tier / Effort:** Tier 1 (`" + tn.t1 + "`) | Tier 2 (`" + tn.t2 + "`) | Tier 3 (`" + tn.t3 + "`)",
     "- **Worktree:** `../wt-<task-id>` (`feat/<task-id>`)",
     "- **Files in scope:** `<explicit file paths — disjoint from sibling wave tasks>`",
     "",

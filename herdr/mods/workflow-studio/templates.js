@@ -76,7 +76,33 @@ function makeTpl(desc, cmd, body) {
   return ["---", "description: " + desc, "command: " + cmd, "---", "", body, ""].join("\n");
 }
 
-export function buildHerdrTemplates(roles, programMap = {}) {
+// Herdr templates live in one folder shared by every project (hc has no per-project templates), so
+// each project's get names of their own: "<folder>-<hash>-impl-t2". The hash is of the project's
+// absolute path, so two projects in folders of the same name don't collide, and relaunching the same
+// folder rewrites the same templates. `caseInsensitive`: Windows and macOS paths.
+export function templatePrefix(projectPath, caseInsensitive) {
+  let p = String(projectPath).replace(/\\/g, "/").replace(/\/+$/, "");
+  if (caseInsensitive) p = p.toLowerCase();
+  let h = 0x811c9dc5; // FNV-1a, 32-bit
+  for (let i = 0; i < p.length; i++) {
+    h ^= p.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  const hash = (h % 1679616).toString(36).padStart(4, "0"); // 36^4: four base-36 characters
+  const leaf = (p.split("/").filter(Boolean).pop() || "").toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 16).replace(/-+$/, "");
+  return (leaf || "project") + "-" + hash;
+}
+
+// The hc template name for each role, e.g. { lead: "myapp-k3f9-lead", t2: "myapp-k3f9-impl-t2" }.
+export function templateNames(prefix) {
+  return { lead: prefix + "-lead", t1: prefix + "-impl-t1", t2: prefix + "-impl-t2", t3: prefix + "-impl-t3" };
+}
+
+// The pre-0.1.7 names, shared by every project. Projects generated before then still dispatch to these.
+export const LEGACY_TEMPLATE_NAMES = { lead: "lead", t1: "impl-t1", t2: "impl-t2", t3: "impl-t3" };
+
+export function buildHerdrTemplates(roles, programMap = {}, names = LEGACY_TEMPLATE_NAMES, projectLabel = "") {
   const argvOf = (k) => (programMap[k] && programMap[k].run) ? programMap[k].run : null;
   const leadCmd = commandForAgent(roles.lead, "lead", argvOf(roles.lead));
   const t1Cmd = commandForAgent(roles.t1, "t1", argvOf(roles.t1));
@@ -85,15 +111,16 @@ export function buildHerdrTemplates(roles, programMap = {}) {
 
   const implBody = "Your role is **Implementer**. Follow `IMPLEMENTER.md` and `PROJECT.md` strictly. Do not spawn subagents, amend commits, or run `just verify-strict`. Complete only the scoped task below, run the Done Gate, commit (`impl: <task-id>`), and report back via `hc send` as instructed.";
 
+  const forProject = projectLabel ? " for " + projectLabel : "";
   return {
-    "lead.md": makeTpl(
-      "Orchestrator (lead) - coordinates specs, worktrees, Herdr workers, and strict gates",
+    [names.lead + ".md"]: makeTpl(
+      "Orchestrator (lead)" + forProject + " - coordinates specs, worktrees, Herdr workers, and strict gates",
       leadCmd,
-      "Your role is **Orchestrator**. Read `ORCHESTRATOR.md`, `PROJECT.md`, and `MODELS.md` first, and run `hc --skill` once so you know how to dispatch and wait on `impl-t1`, `impl-t2`, and `impl-t3` workers via `hc`. Do not write production implementation code unless asked by the Architect."
+      "Your role is **Orchestrator**. Read `ORCHESTRATOR.md`, `PROJECT.md`, and `MODELS.md` first, and run `hc --skill` once so you know how to dispatch and wait on `" + names.t1 + "`, `" + names.t2 + "`, and `" + names.t3 + "` workers via `hc`. Do not write production implementation code unless asked by the Architect."
     ),
-    "impl-t1.md": makeTpl("Tier 1 Implementer (Low effort) - mechanical lint fixes and boilerplate", t1Cmd, implBody),
-    "impl-t2.md": makeTpl("Tier 2 Implementer (Medium effort, default) - scoped feature work", t2Cmd, implBody),
-    "impl-t3.md": makeTpl("Tier 3 Implementer (High effort, escalation) - complex logic and recovery", t3Cmd, implBody),
+    [names.t1 + ".md"]: makeTpl("Tier 1 Implementer" + forProject + " (Low effort) - mechanical lint fixes and boilerplate", t1Cmd, implBody),
+    [names.t2 + ".md"]: makeTpl("Tier 2 Implementer" + forProject + " (Medium effort, default) - scoped feature work", t2Cmd, implBody),
+    [names.t3 + ".md"]: makeTpl("Tier 3 Implementer" + forProject + " (High effort, escalation) - complex logic and recovery", t3Cmd, implBody),
   };
 }
 
@@ -394,7 +421,8 @@ function buildVendorEntrypointMd(fileName, vendorLabel, isLead, isWorker, base =
   ].join("\n");
 }
 
-export function buildProjectFiles({ stack, rigor, roles, programMap = {}, isWindows, baseBranch = "main" }) {
+export function buildProjectFiles({ stack, rigor, roles, programMap = {}, isWindows, baseBranch = "main", templates = LEGACY_TEMPLATE_NAMES }) {
+  const tn = templates;
   const s = stackDetails(stack);
   const base = /^[A-Za-z0-9._\/-]+$/.test(String(baseBranch)) ? String(baseBranch) : "main";
   const covTarget = rigor === "Strict" ? "100" : (rigor === "Standard" ? "90" : "0");
@@ -486,7 +514,7 @@ export function buildProjectFiles({ stack, rigor, roles, programMap = {}, isWind
     "- **Base Branch:** `" + base + "`",
     "- **Task Size Target:** `50-200 LOC`",
     "- **Isolation Strategy:** `git worktree` per parallel task (`just wt-new <task-id>`)",
-    "- **Dispatch Runner:** `Herdr` (`hc` templates: `lead`, `impl-t1`, `impl-t2`, `impl-t3`)",
+    "- **Dispatch Runner:** `Herdr` (`hc` templates for this project: `" + tn.lead + "`, `" + tn.t1 + "`, `" + tn.t2 + "`, `" + tn.t3 + "`; see `MODELS.md`)",
     "",
     "## Verification Gates (`justfile`)",
     "- **Fast Check (Implementer inner loop):** `just check`",
@@ -512,13 +540,15 @@ export function buildProjectFiles({ stack, rigor, roles, programMap = {}, isWind
     "",
     "*Configured for Orchestrator: **" + leadLabel + "** · Workers: **" + workerSummary + "***",
     "",
-    "| Role / Herdr Template | Agent | Command | Responsibility |",
-    "| :--- | :--- | :--- | :--- |",
-    "| **Architect** | Human | — | Goals, invariants, module boundaries, merge approval |",
-    "| **Orchestrator (`lead`)** | " + leadLabel + " | `" + leadCmd + "` | Wave/DAG specs, contract tests, `hc` dispatch, strict gate & review |",
-    "| **Tier 1 (`impl-t1`)** | " + displayNameForAgent(roles.t1, programMap) + " | `" + t1Cmd + "` | Mechanical lint/format fixes, boilerplate, simple coverage branches |",
-    "| **Tier 2 (`impl-t2`)** | " + displayNameForAgent(roles.t2, programMap) + " | `" + t2Cmd + "` | Default workhorse for scoped feature tasks against contract tests |",
-    "| **Tier 3 (`impl-t3`)** | " + displayNameForAgent(roles.t3, programMap) + " | `" + t3Cmd + "` | Circuit-breaker escalation, concurrency, complex logic |",
+    "| Role | Herdr Template (`hc run`) | Agent | Command | Responsibility |",
+    "| :--- | :--- | :--- | :--- | :--- |",
+    "| **Architect** | — | Human | — | Goals, invariants, module boundaries, merge approval |",
+    "| **Orchestrator (`lead`)** | `" + tn.lead + "` | " + leadLabel + " | `" + leadCmd + "` | Wave/DAG specs, contract tests, `hc` dispatch, strict gate & review |",
+    "| **Tier 1 (`impl-t1`)** | `" + tn.t1 + "` | " + displayNameForAgent(roles.t1, programMap) + " | `" + t1Cmd + "` | Mechanical lint/format fixes, boilerplate, simple coverage branches |",
+    "| **Tier 2 (`impl-t2`)** | `" + tn.t2 + "` | " + displayNameForAgent(roles.t2, programMap) + " | `" + t2Cmd + "` | Default workhorse for scoped feature tasks against contract tests |",
+    "| **Tier 3 (`impl-t3`)** | `" + tn.t3 + "` | " + displayNameForAgent(roles.t3, programMap) + " | `" + t3Cmd + "` | Circuit-breaker escalation, concurrency, complex logic |",
+    "",
+    "Herdr keeps templates in one folder shared by all projects, so this project's have names of their own. Workflow Studio rewrites them each time it launches this folder; to change an agent, relaunch with **Overwrite** on rather than editing only this table.",
     "",
   ].join("\n");
 
@@ -535,7 +565,7 @@ export function buildProjectFiles({ stack, rigor, roles, programMap = {}, isWind
   ].join("\n");
 
   const files = {
-    "ORCHESTRATOR.md": mdMarker(buildOrchestratorMd(leadLabel, workerSummary, base)),
+    "ORCHESTRATOR.md": mdMarker(buildOrchestratorMd(leadLabel, workerSummary, base, tn)),
     "IMPLEMENTER.md": mdMarker(buildImplementerMd(leadLabel, workerSummary)),
     "PROJECT.md": mdMarker(projectMd),
     "MODELS.md": mdMarker(modelsMd),
