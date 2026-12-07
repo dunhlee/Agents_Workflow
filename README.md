@@ -10,13 +10,9 @@ A native [Herdr](https://herdr.dev) GUI wizard (`mods/workflow-studio`) and dete
 
 Prerequisite: [Herdr](https://herdr.dev) installed (`herdr-app` + `hc`) and `git`.
 
-### Option 1: `npx` / `npm` (Windows, macOS & Linux)
+### Option 1: `npx` (Windows, macOS & Linux)
 ```sh
-# Directly from GitHub:
 npx github:dunhlee/Agents_Workflow
-
-# Or via npm (once published):
-npx herdr-workflow-studio
 ```
 
 ### Option 2: `curl` (macOS / Linux) & `irm` (Windows PowerShell)
