@@ -9,7 +9,7 @@ import {
 import {
   STACKS, RIGORS, workerTierHint, commandForAgent, leadArgvForAgent,
   buildHerdrTemplates, buildProjectFiles, GENERATED_MARKER, templatePrefix, templateNames,
-  GATE_TOOLS, JUST_MIN_VERSION, gateTools, toolInstallScript,
+  GATE_TOOLS, JUST_MIN_VERSION, gateTools, toolInstallScript, AGENT_INSTALLERS, agentInstallScript,
 } from "./templates.js";
 import { STATUS_LEDGER_MD } from "./protocols.js";
 
@@ -314,7 +314,8 @@ export default class WorkflowStudio extends View {
     cx.spawn(async (cx) => {
       const status = {};
       try {
-        const r = await runSh(TOOL_PROBE_SH, keys.map((k) => GATE_TOOLS[k].bin), { cwd: home(), timeout: 20000 });
+        const r = await runSh(TOOL_PROBE_SH, keys.map((k) => GATE_TOOLS[k].bin), { cwd: home(), timeout: 20000 })
+          .catch((err) => (this.isWindows() ? this.probeToolsWithoutSh(keys) : Promise.reject(err)));
         const found = {};
         let justVersion = null;
         for (const line of String(r.stdout).split(/\r?\n/)) {
@@ -335,6 +336,20 @@ export default class WorkflowStudio extends View {
       this.tools = { keys, status, checking: false, gen };
       cx.notify();
     });
+  }
+
+  // Windows without Git has no sh to run TOOL_PROBE_SH, so look the tools up with where.exe instead
+  // and answer in the same format. This is how a missing Git shows up as missing, with its install.
+  async probeToolsWithoutSh(keys) {
+    const lines = [];
+    for (const k of keys) {
+      const bin = GATE_TOOLS[k].bin;
+      const r = await exec("where.exe", [bin]).catch(() => null);
+      lines.push(`${bin}\t${r && r.code === 0 ? 1 : 0}`);
+    }
+    const jv = await exec("just", ["--version"]).catch(() => null);
+    lines.push(`just-version\t${jv && jv.code === 0 ? String(jv.stdout).split(/\r?\n/)[0] : ""}`);
+    return { code: 0, stdout: lines.join("\n") + "\n", stderr: "" };
   }
 
   missingTools() {
@@ -376,7 +391,7 @@ export default class WorkflowStudio extends View {
           if (!shown.some((x) => x.key === fk)) {
             const known = map[fk];
             if (known) shown.push(known);
-            else shown.push({ key: fk, name: fk === "codex" ? "Codex" : fk, icon: `icons/${fk}.svg`, tint: false, installed: false, run: fk === "codex" ? ["codex", "--no-daemon"] : [fk] });
+            else shown.push({ key: fk, name: AGENT_INSTALLERS[fk] ? AGENT_INSTALLERS[fk].label : fk, icon: `icons/${fk}.svg`, tint: false, installed: false, run: fk === "codex" ? ["codex", "--no-daemon"] : [fk] });
           }
         }
         this.selectableAgents = shown;
@@ -457,20 +472,27 @@ export default class WorkflowStudio extends View {
     cx.notify();
 
     cx.spawn(async (cx) => {
+      // Every check below runs under sh. Without one (Windows without Git) no answer means anything.
+      const shOk = await runSh("exit 0").then((r) => r.code === 0).catch(() => false);
+      if (!shOk) {
+        for (const k of unique) this.authState[k] = "no_shell";
+        cx.notify();
+        return;
+      }
       await Promise.all(unique.map(async (k) => {
         try {
-          if (k === "claude") {
+          // An agent the wizard can install is checked for its binary first, so a missing one
+          // offers Install rather than a Sign in that cannot work.
+          const inst = AGENT_INSTALLERS[k];
+          if (inst && (await runSh('command -v "$1" >/dev/null 2>&1', [inst.bin])).code !== 0) {
+            this.authState[k] = "not_installed";
+          } else if (k === "claude") {
             const r = await runSh("claude auth status --json 2>/dev/null", [], { cwd: home() });
             const ok = r.code === 0 && !/"loggedIn"\s*:\s*false/.test(r.stdout);
             this.authState[k] = ok ? "ok" : "needs_login";
           } else if (k === "codex") {
-            const hasBin = await runSh("command -v codex >/dev/null 2>&1");
-            if (hasBin.code !== 0) {
-              this.authState[k] = "not_installed";
-            } else {
-              const r = await runSh("codex login status >/dev/null 2>&1");
-              this.authState[k] = r.code === 0 ? "ok" : "needs_login";
-            }
+            const r = await runSh("codex login status >/dev/null 2>&1");
+            this.authState[k] = r.code === 0 ? "ok" : "needs_login";
           } else if (k === "antigravity" || k === "agy" || k === "gemini") {
             // A one-shot live prompt (costs a few tokens). Run from home so no project's
             // GEMINI.md or folder-trust prompt is involved; allow a slow first start.
@@ -501,17 +523,18 @@ export default class WorkflowStudio extends View {
     this.close();
   }
 
-  // Runs in an explicit shell: the tab's default shell may be Windows PowerShell 5.1, which rejects `&&`
-  // and, under the default execution policy, refuses npm's npm.ps1 wrapper.
+  // Installs the agent CLI with its vendor's own installer, then signs in, in a tab of its own where
+  // any prompt stays visible. Runs in an explicit shell: the tab's default shell may be Windows
+  // PowerShell 5.1, which rejects `&&`.
   openInstallTab(agentKey) {
-    if (agentKey === "codex") {
-      const argv = this.isWindows()
-        ? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
-          psEncodedCommand("npm install -g @openai/codex; if ($LASTEXITCODE -eq 0) { codex login }")]
-        : ["sh", "-c", "npm install -g @openai/codex && codex login"];
-      run("tab.new", { name: "install-codex", argv });
-      this.close();
-    }
+    const isWin = this.isWindows();
+    const script = agentInstallScript(agentKey, isWin);
+    if (!script) return;
+    const argv = isWin
+      ? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", psEncodedCommand(script)]
+      : ["sh", "-c", script];
+    run("tab.new", { name: `install-${agentKey}`, argv });
+    this.close();
   }
 
   // Asks GitHub (through git, which the workflow needs anyway) for the release tags.
@@ -612,6 +635,11 @@ export default class WorkflowStudio extends View {
         return r;
       };
       try {
+        // 0. Every step below runs under sh, which Windows gets from Git for Windows.
+        if (!(await runSh("exit 0").then((r) => r.code === 0).catch(() => false))) {
+          throw new Error("Workflow Studio needs Git, which brings the shell it sets projects up with. "
+            + "Install it from 7 · Gate Toolchain, restart Herdr, then Launch again.");
+        }
         // 1. Inspect the target first: an existing repo keeps its base branch, and a folder nested
         //    inside another repo is refused (`../wt-<id>` worktrees would land inside that repo).
         const probe = (await sh(GIT_PROBE_SH, [normTarget], "Inspecting the folder")).stdout;
@@ -760,9 +788,11 @@ export default class WorkflowStudio extends View {
     const isInstalled = prog ? prog.installed !== false : true;
     const auth = this.authState[key];
     const missing = auth === "not_installed" || (!auth && !isInstalled);
-    const dotColor = missing ? t.ansi1 : (auth === "ok" ? t.ansi2 : (auth === "needs_login" ? t.blocked : t.ansi2));
+    const noShell = auth === "no_shell";
+    const dotColor = missing ? t.ansi1 : (auth === "ok" ? t.ansi2 : (auth === "needs_login" || noShell ? t.blocked : t.ansi2));
     const statusText = missing ? "not installed"
-      : (auth === "checking" ? "verifying…" : (auth === "ok" ? "verified" : (auth === "needs_login" ? "sign-in required" : "installed")));
+      : (noShell ? "install Git first (Gate Toolchain below)"
+        : (auth === "checking" ? "verifying…" : (auth === "ok" ? "verified" : (auth === "needs_login" ? "sign-in required" : "installed"))));
 
     return h_flex().id(`acct-${key}`).h(32).px(10).gap(7).items_center().rounded(6).border_1().border_color(t.border).bg(t.chrome)
       .child(div().w(7).h(7).rounded_full().bg(dotColor))
@@ -770,7 +800,7 @@ export default class WorkflowStudio extends View {
       .child(div().font_semibold().text_size(S().small).child((prog && prog.name) ? prog.name : key))
       .child(div().text_size(S().small).text_color(missing ? t.ansi1 : (auth === "needs_login" ? t.blocked : t.muted)).child(`· ${statusText}`))
       .when(auth === "needs_login", (el) => el.child(secondaryBtn(`login-${key}`, "Sign in →", t, () => this.openSignInTab(key), true)))
-      .when(missing && key === "codex", (el) => el.child(secondaryBtn("install-codex", "Install CLI →", t, () => this.openInstallTab("codex"), true)));
+      .when(missing && !!AGENT_INSTALLERS[key], (el) => el.child(secondaryBtn(`install-${key}`, "Install & sign in →", t, () => this.openInstallTab(key), true)));
   }
 
   toolChip(t, key) {
@@ -794,6 +824,7 @@ export default class WorkflowStudio extends View {
       : (missing.length === 0 ? "Everything the generated justfile runs is on your PATH."
         : "Missing tools make `just check` / `just cov` fail. You can still launch and install them later.");
     const notes = [
+      ...(isWin && missing.includes("git") ? ["Install Git first: the wizard runs its checks with the shell Git for Windows brings."] : []),
       ...manual.map((k) => `${GATE_TOOLS[k].label}: ${GATE_TOOLS[k].hint}`),
       ...(missing.length ? ["Installed one already? Restart Herdr so it picks up the new PATH, then Re-check."] : []),
     ];

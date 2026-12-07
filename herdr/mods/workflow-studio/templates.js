@@ -138,7 +138,18 @@ const pipxWin = (pkg) => "if (Get-Command pipx -ErrorAction SilentlyContinue) { 
 const cargoInstall = (crate) => "cargo install --locked " + crate;
 
 export const GATE_TOOLS = {
-  git: { bin: "git", label: "git", hint: "install Git from https://git-scm.com/downloads", win: null, unix: null },
+  git: {
+    bin: "git", label: "git", hint: "install Git from https://git-scm.com/downloads",
+    // Git for Windows also brings the sh.exe the wizard and the generated justfile run under.
+    win: "if (Get-Command winget -ErrorAction SilentlyContinue) { winget install --id Git.Git -e --source winget } "
+      + "else { Write-Host 'winget is not available: install Git from https://git-scm.com/downloads' -ForegroundColor Yellow }",
+    unix: "if command -v brew >/dev/null 2>&1; then brew install git; "
+      + "elif [ \"$(uname)\" = Darwin ]; then xcode-select --install; "
+      + "elif command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y git; "
+      + "elif command -v dnf >/dev/null 2>&1; then sudo dnf install -y git; "
+      + "elif command -v pacman >/dev/null 2>&1; then sudo pacman -S --needed --noconfirm git; "
+      + "else echo 'Install Git from https://git-scm.com/downloads'; fi",
+  },
   just: {
     bin: "just", label: "just >= 1.44", hint: "see https://just.systems/man/en/packages.html",
     win: "if (Get-Command winget -ErrorAction SilentlyContinue) { winget install --id Casey.Just -e } else { cargo install --locked just }",
@@ -196,6 +207,54 @@ export function toolInstallScript(keys, isWindows) {
       + "\nWrite-Host '" + done + "' -ForegroundColor Green\n";
   }
   return steps.map((tl) => "echo '==> " + tl.label + "'\n" + tl.unix).join("\n") + "\necho '" + done + "'\n";
+}
+
+// Agent CLIs the wizard can install, each with its vendor's own standalone installer (none needs
+// Node.js), then the CLI's sign-in. Each installer puts its binary in a per-user folder.
+export const AGENT_INSTALLERS = {
+  claude: {
+    label: "Claude Code", bin: "claude", login: "claude auth login",
+    win: "https://claude.ai/install.ps1", unix: "curl -fsSL https://claude.ai/install.sh | bash",
+  },
+  antigravity: {
+    label: "Antigravity", bin: "agy", login: "agy",
+    win: "https://antigravity.google/cli/install.ps1", unix: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+  },
+  codex: {
+    label: "Codex", bin: "codex", login: "codex login",
+    win: "https://chatgpt.com/codex/install.ps1", unix: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+  },
+};
+AGENT_INSTALLERS.agy = AGENT_INSTALLERS.antigravity;
+
+// The script for an install tab: the installer, then the sign-in when the new binary can be found.
+// Herdr itself keeps the PATH it started with, so the closing line asks for a restart.
+export function agentInstallScript(key, isWindows) {
+  const a = AGENT_INSTALLERS[key];
+  if (!a) return "";
+  const done = "Done. Restart Herdr so it finds " + a.bin + ", then reopen Workflow Studio and click Verify Sign-In.";
+  if (isWindows) {
+    return [
+      "Write-Host '==> Installing " + a.label + "' -ForegroundColor Cyan",
+      // A child scope keeps the installer's StrictMode and $ErrorActionPreference out of this script.
+      "try { & { irm " + a.win + " | iex } } catch { Write-Host \"Install failed: $_\" -ForegroundColor Red }",
+      "$env:Path = @([Environment]::GetEnvironmentVariable('Path', 'User'), [Environment]::GetEnvironmentVariable('Path', 'Machine'),"
+        + " (Join-Path $HOME '.local\\bin'), (Join-Path $env:LOCALAPPDATA 'agy\\bin')) -join ';'",
+      "if (Get-Command " + a.bin + " -ErrorAction SilentlyContinue) { Write-Host '==> Signing in' -ForegroundColor Cyan; " + a.login + " } "
+        + "else { Write-Host '" + a.bin + " is not on PATH yet.' -ForegroundColor Yellow }",
+      "Write-Host '" + done + "' -ForegroundColor Green",
+      "",
+    ].join("\n");
+  }
+  return [
+    "echo '==> Installing " + a.label + "'",
+    a.unix,
+    "PATH=\"$HOME/.local/bin:$PATH\"; export PATH",
+    "if command -v " + a.bin + " >/dev/null 2>&1; then echo '==> Signing in'; " + a.login + "; "
+      + "else echo '" + a.bin + " is not on PATH yet.'; fi",
+    "echo '" + done + "'",
+    "",
+  ].join("\n");
 }
 
 // Marker written into generated text files. Overwrite mode only deletes obsolete files that carry

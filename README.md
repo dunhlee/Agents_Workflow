@@ -8,13 +8,15 @@ A native [Herdr](https://herdr.dev) GUI wizard (`mods/workflow-studio`) and dete
 
 ## Before you start
 
-You need:
+All you need is **[Herdr](https://herdr.dev)** (`herdr-app` and `hc`). Install it with `irm https://herdr.dev/install.ps1 | iex` (Windows) or `curl -fsSL https://herdr.dev/install.sh | sh` (macOS / Linux).
 
-- **[Herdr](https://herdr.dev)** (`herdr-app` and `hc`). Install it with `irm https://herdr.dev/install.ps1 | iex` (Windows) or `curl -fsSL https://herdr.dev/install.sh | sh` (macOS / Linux).
-- **Git.** On Windows, [Git for Windows](https://git-scm.com/downloads): the project's `justfile` runs its recipes with the `sh.exe` it ships, and the installer puts that on your PATH for you.
-- **At least one coding agent CLI**, such as Claude Code, Antigravity, Gemini CLI or Codex. The wizard checks that each one you pick is signed in, with a **Sign in →** button if not.
+The wizard checks for everything else and installs it with one click:
 
-The wizard checks for the rest and installs it with one click where it can: [`just`](https://just.systems) 1.44 or newer, and the build tools your project's stack needs (for example `cargo-nextest` for Rust or `pnpm` for TypeScript).
+- **Git.** On Windows this is [Git for Windows](https://git-scm.com/downloads), installed with `winget`; the wizard and the project's `justfile` run under the `sh.exe` it ships, and the wizard puts that on your PATH. Install it first: until it's there, the wizard can't check sign-ins or set up a project.
+- **A coding agent CLI.** Claude Code, Antigravity and Codex each get an **Install & sign in →** button that runs the vendor's own installer (no Node.js needed) and then its sign-in. Any other CLI Herdr knows about (Gemini CLI, OpenCode, Copilot, Pi) works once it's installed. Each agent you pick gets a **Sign in →** button if it isn't signed in.
+- **The gate tools:** [`just`](https://just.systems) 1.44 or newer, and the build tools your project's stack needs (for example `cargo-nextest` for Rust or `pnpm` for TypeScript).
+
+Herdr keeps the PATH it started with, so after installing anything, restart Herdr and reopen the wizard.
 
 ## Install in 1 Command
 
@@ -28,7 +30,7 @@ irm https://raw.githubusercontent.com/dunhlee/Agents_Workflow/main/install.ps1 |
 curl -fsSL https://raw.githubusercontent.com/dunhlee/Agents_Workflow/main/install.sh | sh
 ```
 
-**Or with `npx`** (any platform; needs [Node.js](https://nodejs.org) 18 or newer):
+**Or with `npx`**, if you already have [Node.js](https://nodejs.org) 18 or newer (the two commands above don't need it):
 ```sh
 npx github:dunhlee/Agents_Workflow
 ```
@@ -40,7 +42,7 @@ Each one installs the Workflow Studio mod into Herdr, starts Herdr if it isn't r
 ## Your First Five Minutes
 
 1. **Pick a folder.** An existing project, or a new folder for a new one. The wizard picks the tech stack from the files it finds there (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, ...), or **General** for an empty folder.
-2. **Pick your agents.** One Orchestrator (`lead`) that plans and reviews, and the Implementers that write the code: one agent for all three tiers, or **Customize per tier…**. Click **Verify Sign-In**, and **Install N missing →** if the Gate Toolchain lists anything missing.
+2. **Pick your agents.** One Orchestrator (`lead`) that plans and reviews, and the Implementers that write the code: one agent for all three tiers, or **Customize per tier…**. Click **Install N missing →** if the Gate Toolchain lists anything missing (Git first), **Install & sign in →** for an agent that isn't installed yet, then **Verify Sign-In**. Restart Herdr after an install so it finds the new tools.
 3. **Click Launch Project in Herdr.** The wizard:
    - writes the workflow files into the folder: `ORCHESTRATOR.md`, `IMPLEMENTER.md`, `PROJECT.md`, `MODELS.md`, `AGENTS.md`, a `justfile` with the quality gates, and `CLAUDE.md` / `GEMINI.md` / `.codex/config.toml` only for the agents you chose. Files already there are kept unless you turn on **Overwrite**;
    - writes this project's Herdr templates (`<project>-lead`, `<project>-impl-t1..t3`; `MODELS.md` lists them);
