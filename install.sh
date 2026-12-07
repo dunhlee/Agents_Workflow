@@ -53,12 +53,15 @@ fi
 herdr-app check "$MOD_DST"
 echo "[OK] Installed Workflow Studio GUI mod into $MOD_DST"
 
-if ! herdr-app status >/dev/null 2>&1; then
+# A window is ready once `status` reports its layout (the same test install.ps1 and bin/cli.mjs use).
+herdr_ready() { herdr-app status 2>/dev/null | grep -q '"layout"[[:space:]]*:'; }
+
+if ! herdr_ready; then
   echo "Starting Herdr…"
   nohup herdr-app >/dev/null 2>&1 &
   i=0
   while [ $i -lt 30 ]; do
-    if herdr-app status >/dev/null 2>&1; then break; fi
+    if herdr_ready; then break; fi
     sleep 0.5
     i=$((i + 1))
   done

@@ -77,6 +77,16 @@ function Invoke-Native {
     }
 }
 
+# Windows PowerShell 5.1 (and pwsh with $PSNativeCommandArgumentPassing = 'Legacy') hands native programs an
+# argument's quotes unescaped, and wraps it in quotes of its own depending on where its spaces fall, so JSON
+# reaches them broken; PowerShell 7.3+ escapes arguments itself. For the legacy case, spaces (which compressed
+# JSON only has inside strings) become \u0020 so PowerShell never adds quotes, and quotes are escaped by MSVC
+# rules (backslashes before a quote are doubled, then \").
+function ConvertTo-NativeJsonArg([string]$Json) {
+    if ($PSVersionTable.PSVersion -ge [version]'7.3' -and $PSNativeCommandArgumentPassing -ne 'Legacy') { return $Json }
+    return [regex]::Replace($Json.Replace(' ', ([string][char]92 + 'u0020')), '(\\*)"', { param($m) ($m.Groups[1].Value * 2) + '\"' })
+}
+
 # ---------------------------------------------------------------------------
 # 1. Non-Elevated Windows Session Check & Binary Discovery
 # ---------------------------------------------------------------------------
@@ -468,7 +478,12 @@ try {
     # Ensure at least one commit exists on HEAD so 'git worktree add' works immediately
     $headCheck = Invoke-Native { git rev-parse --verify HEAD }
     if (-not $headCheck.Success) {
-        [void](Invoke-Native { git add . })
+        # Commit only the workflow files, never whatever else already sits in the folder (.env, keys, builds).
+        $workflowFiles = @("ORCHESTRATOR.md", "IMPLEMENTER.md", "PROJECT.md", "MODELS.md", "AGENTS.md", "CLAUDE.md",
+            "GEMINI.md", "justfile", ".gitignore", ".claude/settings.json", ".codex/config.toml") | Where-Object { Test-Path -LiteralPath $_ }
+        if (-not $workflowFiles) { throw "No workflow files to commit in $ResolvedProject" }
+        $addRes = Invoke-Native { git add -- $workflowFiles }
+        if (-not $addRes.Success) { throw "git add failed:`n$($addRes.Output)" }
         $commitRes = Invoke-Native { git commit -m "chore: bootstrap multi-agent workflow" }
         if (-not $commitRes.Success) { throw "Initial git commit failed:`n$($commitRes.Output)" }
         Write-Ok "Created initial baseline commit on 'main' (required for git worktrees)."
@@ -524,7 +539,8 @@ for ($i = 0; $i -lt 30; $i++) {
 if ($windowReady) {
     $skillshareLayout = Join-Path $HOME ".config\herdr-app\layouts\herdr-skillshare.json"
     if (Test-Path $skillshareLayout) {
-        [void](Invoke-Native { herdr-app do layout.switch '{\"name\":\"herdr-skillshare\"}' })
+        $layoutPayload = ConvertTo-NativeJsonArg '{"name":"herdr-skillshare"}'
+        [void](Invoke-Native { herdr-app do layout.switch $layoutPayload })
         Write-Ok "Active layout ensured: herdr-skillshare"
     }
 
@@ -535,7 +551,7 @@ if ($windowReady) {
     } else { $null }
 
     if ($existingSpace) {
-        $selPayload = (@{ id = $existingSpace.id } | ConvertTo-Json -Compress) -replace '"', '\"'
+        $selPayload = ConvertTo-NativeJsonArg (@{ id = $existingSpace.id } | ConvertTo-Json -Compress)
         [void](Invoke-Native { herdr-app do space.select $selPayload })
         Write-Ok "Focused existing Space '$($existingSpace.name)' ($($existingSpace.id)) in herdr-app."
     } else {
@@ -552,8 +568,8 @@ if ($windowReady) {
             task   = $bootPrompt
         } | ConvertTo-Json -Compress
 
-        # Escape inner quotes for Win32 CommandLineToArgvW parsing
-        $escapedPayload = $payload -replace '"', '\"'
+        # Paths and the codex argv carry backslashes and \" sequences, so a plain '"' -> '\"' swap is not enough.
+        $escapedPayload = ConvertTo-NativeJsonArg $payload
         $spaceRes = Invoke-Native { herdr-app do space.new $escapedPayload }
         if (-not $spaceRes.Success -or -not $spaceRes.Output -or $spaceRes.Output -match '"error"\s*:') {
             throw "Failed to create space '$SpaceName' in herdr-app:`n$($spaceRes.Output)"

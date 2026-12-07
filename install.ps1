@@ -4,6 +4,9 @@
     Works both locally (`.\install.ps1`) and remotely via PowerShell:
       irm https://raw.githubusercontent.com/<owner>/<repo>/main/install.ps1 | iex
 #>
+# Everything runs in a child scope so `irm | iex` leaves no variables or $ErrorActionPreference = "Stop"
+# behind in the caller's PowerShell session.
+& {
 $ErrorActionPreference = "Stop"
 
 $RepoSlug = if ($env:WORKFLOW_STUDIO_REPO) { $env:WORKFLOW_STUDIO_REPO } else { "dunhlee/Agents_Workflow" }
@@ -111,9 +114,20 @@ for ($i = 0; $i -lt 30; $i++) {
     }
     Start-Sleep -Milliseconds 500
 }
+# Windows PowerShell 5.1 passes the quotes unescaped (so they need \"), PowerShell 7.3+ escapes them itself.
+$openArg = if ($PSVersionTable.PSVersion -ge [version]'7.3' -and $PSNativeCommandArgumentPassing -ne 'Legacy') {
+    '{"name":"workflow-studio"}'
+} else {
+    '{\"name\":\"workflow-studio\"}'
+}
+$opened = $false
 if ($ready) {
-    [void](& herdr-app do mod.open '{\"name\":\"workflow-studio\"}' 2>&1 | Out-String)
+    $openOut = (& herdr-app do mod.open $openArg 2>&1 | Out-String)
+    $opened = $LASTEXITCODE -eq 0 -and $openOut -notmatch '"error"\s*:'
+}
+if ($opened) {
     Write-Host "[OK] Opened Workflow Studio inside Herdr!" -ForegroundColor Green
 } else {
     Write-Host "[!] Open Herdr and press Ctrl+Shift+P -> 'Workflow Studio: New / Setup Project…'" -ForegroundColor Yellow
+}
 }

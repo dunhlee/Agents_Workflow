@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Cross-platform zero-dependency npx installer for Herdr Workflow Studio.
-// Usage: npx herdr-workflow-studio   (or: npx github:<owner>/<repo>)
+// Usage: npx github:dunhlee/Agents_Workflow   (or `npx github:dunhlee/Agents_Workflow#v0.1.1` to pin a release)
 
 import fs from "node:fs";
 import os from "node:os";
