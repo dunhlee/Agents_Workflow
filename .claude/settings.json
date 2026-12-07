@@ -1,0 +1,24 @@
+{
+  "permissions": {
+    "allow": [
+      "Read",
+      "Edit",
+      "Write",
+      "Glob",
+      "Grep",
+      "Bash(just check*)",
+      "Bash(just audit*)",
+      "Bash(just cov*)",
+      "Bash(just wt-*)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git add *)",
+      "Bash(git commit -m *)",
+      "Bash(hc *)"
+    ],
+    "deny": [
+      "Bash(git reset --hard*)"
+    ]
+  }
+}

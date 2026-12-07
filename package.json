@@ -1,0 +1,41 @@
+{
+  "name": "herdr-workflow-studio",
+  "version": "0.1.0",
+  "description": "Native Herdr GUI wizard & LLM-agnostic multi-agent workflow installer (Claude, Gemini/Antigravity, Codex, OpenCode, Copilot)",
+  "author": "Adam Lee (https://github.com/dunhlee)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dunhlee/Agents_Workflow.git"
+  },
+  "homepage": "https://github.com/dunhlee/Agents_Workflow#readme",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "herdr-workflow-studio": "./bin/cli.mjs"
+  },
+  "files": [
+    "bin/",
+    "herdr/mods/workflow-studio/",
+    "herdr/templates/",
+    "herdr/config.toml",
+    "AGENTS.md",
+    "ORCHESTRATOR.md",
+    "IMPLEMENTER.md",
+    "PROJECT.md",
+    "MODELS.md",
+    "README.md"
+  ],
+  "keywords": [
+    "herdr",
+    "herdr-mod",
+    "multi-agent",
+    "claude-code",
+    "gemini",
+    "antigravity",
+    "codex",
+    "orchestrator"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

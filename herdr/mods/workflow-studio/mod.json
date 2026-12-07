@@ -1,0 +1,16 @@
+{
+  "place": "none",
+  "title": "Workflow Studio",
+  "overlay": {
+    "width": 720,
+    "height": 650
+  },
+  "palette": [
+    {
+      "title": "Workflow Studio: New / Setup Project…",
+      "command": "mod.open",
+      "args": { "name": "workflow-studio" },
+      "words": "workflow project init setup multi-agent claude gemini agy codex orchestrator"
+    }
+  ]
+}

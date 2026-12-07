@@ -1,0 +1,9 @@
+# Build & coverage artifacts
+/target/
+/mutants.out*/
+*.lcov
+*.profraw
+
+# Orchestrator local ledger & worker logs (kept out of branches to prevent merge conflicts)
+/.tasks/STATUS.md
+/.tasks/*.log
