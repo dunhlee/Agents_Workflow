@@ -14,6 +14,7 @@ Native Herdr GUI setup wizard for LLM-agnostic Orchestrator + Implementer multi-
 - Access disclosure. Nothing runs until you click. The mod contacts GitHub only on **Check for updates** / **Update**, and on your clicks it also:
   - runs local `sh`, `git` and agent CLIs via `exec`. **Verify Sign-In** runs `claude auth status` and `codex login status`, and for Antigravity/Gemini a one-line live prompt (`agy -p` / `gemini -p`) that uses a few tokens;
   - **Install CLI →** opens a tab running `npm install -g @openai/codex && codex login`;
+  - when the wizard opens, and when you change stack or rigor, it looks up the gate tools the generated `justfile` runs (`git`, `just` and its version, `hc`, plus the stack's tools such as `cargo-nextest` or `diff-cover`) with `command -v`, which runs nothing else. **Install N missing →** opens a tab that installs the missing ones that have a one-line install (`winget`/`brew`/`cargo install`/`npm install -g`/`pipx`); tools without one (Rust, Go, Node, `pytest`) get a hint instead;
   - **Launch** writes `lead.md` and `impl-t1..t3.md` into the global `herdr-core/templates` folder (a differing existing template is kept as `*.bak`) and, on Windows, appends Git for Windows' `bin` (for `sh.exe`) to your **User PATH**;
   - scaffolds workflow files into the folder you choose (existing files are kept unless *Overwrite* is on; then a differing file is first saved as `*.bak`), merges missing lines into `.gitignore`, and in a new repository runs `git init` and commits **only** the files it wrote.
 

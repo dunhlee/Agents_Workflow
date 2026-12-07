@@ -9,6 +9,7 @@ import {
 import {
   STACKS, RIGORS, workerTierHint, commandForAgent, leadArgvForAgent,
   buildHerdrTemplates, buildProjectFiles, GENERATED_MARKER,
+  GATE_TOOLS, JUST_MIN_VERSION, gateTools, toolInstallScript,
 } from "./templates.js";
 import { STATUS_LEDGER_MD } from "./protocols.js";
 
@@ -25,14 +26,17 @@ const RETIRE_FILE_SH = '[ -f "$1" ] && grep -qF "$2" "$1" && mv -f "$1" "$1.bak"
 const MERGE_GITIGNORE_SH = 'f="$1"; shift; touch "$f" || exit 1; cr=$(printf "\\r"); for l in "$@"; do '
   + 'grep -qxF -e "$l" -e "$l$cr" "$f" && continue; '
   + '[ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ] && echo >> "$f"; printf "%s\\n" "$l" >> "$f"; done';
-// Prints "<toplevel>\t<branch>" when "$1" is inside a Git work tree, else nothing.
 // Prints "<root|nested>\t<toplevel>\t<branch>" when "$1" is inside a Git work tree, else nothing.
-// root/nested is decided on physical paths (pwd -P), so symlinked folders (macOS /tmp -> /private/tmp)
-// and case differences on case-insensitive disks (macOS, Windows) don't look like a nested folder.
-const GIT_PROBE_SH = 'cd "$1" 2>/dev/null || exit 0; top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0; '
+// A folder that does not exist yet is probed from its nearest existing parent: if that parent is in a
+// repository, the new folder would be nested in it. root/nested is decided on physical paths (pwd -P),
+// so symlinked folders (macOS /tmp -> /private/tmp) and case differences on case-insensitive disks
+// (macOS, Windows) don't look like a nested folder.
+const GIT_PROBE_SH = 'd="$1"; walked=0; while [ ! -d "$d" ]; do p=$(dirname "$d"); '
+  + 'case "$p" in "$d"|.) exit 0;; esac; d=$p; walked=1; done; '
+  + 'cd "$d" 2>/dev/null || exit 0; top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0; '
   + 'lc() { printf "%s" "$1" | tr "[:upper:]" "[:lower:]"; }; '
   + 'here=$(pwd -P); root=$(cd "$top" && pwd -P); '
-  + 'if [ "$(lc "$here")" = "$(lc "$root")" ]; then kind=root; else kind=nested; fi; '
+  + 'if [ "$walked" = 0 ] && [ "$(lc "$here")" = "$(lc "$root")" ]; then kind=root; else kind=nested; fi; '
   + 'printf "%s\\t%s\\t%s" "$kind" "$top" "$(git symbolic-ref -q --short HEAD || echo main)"';
 // Prints herdr-core's settings folder as hc itself resolves it: %APPDATA%\herdr-core on Windows,
 // else $XDG_CONFIG_HOME/herdr-core, defaulting to ~/.config/herdr-core (macOS and Linux). "$1": win | unix.
@@ -45,6 +49,11 @@ const GIT_BASELINE_SH = 'cd "$1" || exit 1; b="$2"; shift 2; '
   + '{ [ -d .git ] || git init -q -b "$b"; } || exit 1; '
   + 'git rev-parse -q --verify HEAD >/dev/null && exit 0; '
   + 'git add -- "$@" && git commit -q -m "chore: bootstrap multi-agent workflow"';
+
+// Prints "<bin>\t1" (on PATH) or "<bin>\t0" for each argument, then "just-version\t<just --version>".
+const TOOL_PROBE_SH = 'for b in "$@"; do if command -v "$b" >/dev/null 2>&1; then printf "%s\\t1\\n" "$b"; '
+  + 'else printf "%s\\t0\\n" "$b"; fi; done; '
+  + 'printf "just-version\\t%s\\n" "$(just --version 2>/dev/null | head -n 1)"';
 
 // Updates. Releases are this repo's vX.Y.Z tags; MOD_VERSION must equal package.json's "version"
 // and the tag it ships in. Nothing reaches the network until the person clicks "Check for updates".
@@ -211,11 +220,69 @@ export default class WorkflowStudio extends View {
     this.busyText = "";
     this.error = null;
     this.update = { state: "idle", tag: null }; // idle | checking | current | available | error
+    // Gate toolchain: keys being shown, and per key "ok" | "missing" | "old" | "unknown".
+    this.tools = { keys: gateTools(this.stack, this.rigor), status: {}, checking: false, gen: 0 };
 
     if (checking()) return;
 
     this.handle.focus();
     this.detectAgents(cx);
+    this.checkTools(cx);
+  }
+
+  // Looks up the tools the generated justfile needs for the chosen stack and rigor, in one sh call.
+  // Herdr's own PATH is what is checked, so a tool installed since Herdr started may need a restart.
+  checkTools(cx) {
+    const keys = gateTools(this.stack, this.rigor);
+    const gen = this.tools.gen + 1;
+    this.tools = { keys, status: {}, checking: true, gen };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const status = {};
+      try {
+        const r = await runSh(TOOL_PROBE_SH, keys.map((k) => GATE_TOOLS[k].bin), { cwd: home(), timeout: 20000 });
+        const found = {};
+        let justVersion = null;
+        for (const line of String(r.stdout).split(/\r?\n/)) {
+          const [name, value = ""] = line.split("\t");
+          if (name === "just-version") {
+            const m = /(\d+)\.(\d+)\.(\d+)/.exec(value);
+            justVersion = m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+          } else if (name) {
+            found[name] = value.trim() === "1";
+          }
+        }
+        for (const k of keys) status[k] = found[GATE_TOOLS[k].bin] ? "ok" : "missing";
+        if (status.just === "ok" && justVersion && compareVersions(justVersion, JUST_MIN_VERSION) < 0) status.just = "old";
+      } catch {
+        for (const k of keys) status[k] = "unknown";
+      }
+      if (gen !== this.tools.gen) return; // stack or rigor changed meanwhile; a newer check is running
+      this.tools = { keys, status, checking: false, gen };
+      cx.notify();
+    });
+  }
+
+  missingTools() {
+    return this.tools.keys.filter((k) => this.tools.status[k] === "missing" || this.tools.status[k] === "old");
+  }
+
+  // Missing tools that have a one-line install on this platform.
+  installableTools() {
+    const isWin = this.isWindows();
+    return this.missingTools().filter((k) => (isWin ? GATE_TOOLS[k].win : GATE_TOOLS[k].unix));
+  }
+
+  // Runs the installs in their own tab, where the output (and any winget or brew prompt) stays visible.
+  installMissingTools() {
+    const isWin = this.isWindows();
+    const script = toolInstallScript(this.installableTools(), isWin);
+    if (!script) return;
+    const argv = isWin
+      ? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", psEncodedCommand(script)]
+      : ["sh", "-c", script];
+    run("tab.new", { name: "install-gate-tools", argv });
+    this.close();
   }
 
   detectAgents(cx) {
@@ -544,10 +611,12 @@ export default class WorkflowStudio extends View {
         const leadName = (leadProg && leadProg.name) ? leadProg.name : roles.lead;
         const workerProg = this.programMap[roles.t2];
         const workerName = (workerProg && workerProg.name) ? workerProg.name : roles.t2;
+        const missing = this.missingTools().map((k) => GATE_TOOLS[k].label);
+        const toolWarning = missing.length ? ` · Gates need: ${missing.join(", ")}` : "";
         notify({
           title: `Space '${spaceName}' launched`,
-          body: `Lead: ${leadName} · Workers: ${workerName} · ${this.stack.toUpperCase()} (${this.rigor})${templateWarning}`,
-          level: templateWarning ? "warning" : "success",
+          body: `Lead: ${leadName} · Workers: ${workerName} · ${this.stack.toUpperCase()} (${this.rigor})${templateWarning}${toolWarning}`,
+          level: templateWarning || toolWarning ? "warning" : "success",
         });
         this.busy = false;
         this.close();
@@ -618,6 +687,47 @@ export default class WorkflowStudio extends View {
       .child(div().text_size(S().small).text_color(missing ? t.ansi1 : (auth === "needs_login" ? t.blocked : t.muted)).child(`· ${statusText}`))
       .when(auth === "needs_login", (el) => el.child(secondaryBtn(`login-${key}`, "Sign in →", t, () => this.openSignInTab(key), true)))
       .when(missing && key === "codex", (el) => el.child(secondaryBtn("install-codex", "Install CLI →", t, () => this.openInstallTab("codex"), true)));
+  }
+
+  toolChip(t, key) {
+    const st = this.tools.checking ? "checking" : (this.tools.status[key] || "unknown");
+    const bad = st === "missing" || st === "old";
+    const dotColor = st === "ok" ? t.ansi2 : (st === "missing" ? t.ansi1 : (st === "old" ? t.blocked : t.muted));
+    const text = { ok: "found", missing: "missing", old: "too old", checking: "checking…", unknown: "not checked" }[st];
+    return h_flex().id(`tool-${key}`).h(28).px(9).gap(6).items_center().rounded(6).border_1().border_color(t.border).bg(t.chrome)
+      .child(div().w(7).h(7).rounded_full().bg(dotColor))
+      .child(div().font_semibold().text_size(S().small).child(GATE_TOOLS[key].label))
+      .child(div().text_size(S().small).text_color(bad ? (st === "old" ? t.blocked : t.ansi1) : t.muted).child(`· ${text}`));
+  }
+
+  renderToolchain(t, section) {
+    const s = S();
+    const missing = this.tools.checking ? [] : this.missingTools();
+    const installable = this.tools.checking ? [] : this.installableTools();
+    const isWin = this.isWindows();
+    const manual = missing.filter((k) => !(isWin ? GATE_TOOLS[k].win : GATE_TOOLS[k].unix));
+    const summary = this.tools.checking ? "Checking the tools this project's gates run…"
+      : (missing.length === 0 ? "Everything the generated justfile runs is on your PATH."
+        : "Missing tools make `just check` / `just cov` fail. You can still launch and install them later.");
+    const notes = [
+      ...manual.map((k) => `${GATE_TOOLS[k].label}: ${GATE_TOOLS[k].hint}`),
+      ...(missing.length ? ["Installed one already? Restart Herdr so it picks up the new PATH, then Re-check."] : []),
+    ];
+    return v_flex().gap(6)
+      .child(h_flex().justify_between().items_center()
+        .child(section("7 · GATE TOOLCHAIN"))
+        .child(h_flex().gap(6).items_center()
+          .children([
+            installable.length ? h_flex().id("install-tools").h(24).px(9).gap(5).flex_none().items_center().rounded(6)
+              .bg(t.solid).border_1().border_color(t.solid).text_size(s.small).font_semibold().text_color(t.solid_foreground)
+              .cursor_pointer().hover((st) => st.opacity(0.88)).active((st) => st.opacity(0.72))
+              .on_mouse_down("left", stop).on_click(() => this.installMissingTools())
+              .child(`Install ${installable.length} missing →`) : null,
+            secondaryBtn("recheck-tools", "Re-check", t, (_e, cx) => this.checkTools(cx), true),
+          ].filter(Boolean))))
+      .child(div().text_size(s.small).text_color(t.muted).child(summary))
+      .child(h_flex().gap(6).flex_wrap().children(this.tools.keys.map((k) => this.toolChip(t, k))))
+      .children(notes.map((n) => div().text_size(s.small).text_color(t.muted).child(`• ${n}`)));
   }
 
   cycleTierAgent(tierKey, cx) {
@@ -729,7 +839,7 @@ export default class WorkflowStudio extends View {
                   .border_1().border_color(on ? t.accent : t.border).bg(on ? t.selected : t.chrome)
                   .text_size(s.small).when(on, (el) => el.font_semibold())
                   .hover((st) => st.bg(on ? t.selected : t.hover)).on_mouse_down("left", stop)
-                  .on_click((_e, cx) => { this.stack = k; cx.notify(); }).child(label);
+                  .on_click((_e, cx) => { this.stack = k; this.checkTools(cx); }).child(label);
               }))))
             .child(v_flex().flex_1().gap(6)
               .child(section("5 · RIGOR PROFILE"))
@@ -739,7 +849,7 @@ export default class WorkflowStudio extends View {
                   .border_1().border_color(on ? t.accent : t.border).bg(on ? t.selected : t.chrome)
                   .text_size(s.small).when(on, (el) => el.font_semibold())
                   .hover((st) => st.bg(on ? t.selected : t.hover)).on_mouse_down("left", stop)
-                  .on_click((_e, cx) => { this.rigor = k; cx.notify(); }).child(label);
+                  .on_click((_e, cx) => { this.rigor = k; this.checkTools(cx); }).child(label);
               })))))
 
           // 5. Account Verification
@@ -748,6 +858,9 @@ export default class WorkflowStudio extends View {
               .child(section("6 · SELECTED ACCOUNTS"))
               .child(secondaryBtn("verify-btn", "Verify Sign-In", t, (_e, cx) => this.verifyAccounts(cx), true)))
             .child(h_flex().gap(8).flex_wrap().children(uniqueAgents.map((k) => this.agentStatusChip(t, k)))))
+
+          // 7. Gate toolchain
+          .child(this.renderToolchain(t, section))
 
           // Overwrite checkbox
           .child(h_flex().id("overwrite-row").gap(8).items_center().cursor_pointer()
