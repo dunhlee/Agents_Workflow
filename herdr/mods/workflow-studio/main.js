@@ -55,6 +55,25 @@ const TOOL_PROBE_SH = 'for b in "$@"; do if command -v "$b" >/dev/null 2>&1; the
   + 'else printf "%s\\t0\\n" "$b"; fi; done; '
   + 'printf "just-version\\t%s\\n" "$(just --version 2>/dev/null | head -n 1)"';
 
+// Prints the name of each stack marker file ("$2"...) found directly in folder "$1", one per line.
+// A folder that does not exist yet prints nothing.
+const STACK_PROBE_SH = 'd="$1"; shift; [ -d "$d" ] || exit 0; for f in "$@"; do [ -e "$d/$f" ] && printf "%s\\n" "$f"; done; exit 0';
+
+// Marker files at a project's root, per stack. A folder whose markers point at one stack gets it;
+// none, or more than one (a polyglot root), gets "general", whose gates the lead configures.
+const STACK_MARKERS = {
+  rust: ["Cargo.toml"],
+  go: ["go.mod"],
+  typescript: ["package.json", "tsconfig.json"],
+  python: ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile"],
+};
+
+// { stack, found: [marker files] } for the marker names a probe printed.
+function stackFromMarkers(found) {
+  const stacks = Object.keys(STACK_MARKERS).filter((k) => STACK_MARKERS[k].some((f) => found.includes(f)));
+  return { stack: stacks.length === 1 ? stacks[0] : "general", found, stacks };
+}
+
 // Updates. Releases are this repo's vX.Y.Z tags; MOD_VERSION must equal package.json's "version"
 // and the tag it ships in. Nothing reaches the network until the person clicks "Check for updates".
 const MOD_VERSION = "0.1.5";
@@ -200,6 +219,7 @@ export default class WorkflowStudio extends View {
     this.folderInput.on("change", (_e, cx) => {
       this.folder = this.folderInput.value();
       this.error = null;
+      this.detectStack(cx, 400); // typing: wait for a pause before probing
       cx.notify();
     });
     this.folder = initialDir;
@@ -212,8 +232,13 @@ export default class WorkflowStudio extends View {
     this.splitTiers = false;
     this.tierAgents = { t1: "claude", t2: "claude", t3: "claude" };
 
-    this.stack = "rust";
-    this.rigor = "Strict";
+    // The stack follows the folder (see detectStack) until the person picks one; "general" needs no
+    // toolchain. Standard is the default rigor: Strict's mutation testing and 100% coverage are opt-in.
+    this.stack = "general";
+    this.rigor = "Standard";
+    // Where the stack came from: null (not probed yet) | { stack, found, stacks } | { manual: true }.
+    this.stackOrigin = null;
+    this.stackGen = 0;
     this.overwrite = false;
     this.authState = {}; // { [key]: "checking" | "ok" | "needs_login" }
     this.busy = false;
@@ -227,7 +252,52 @@ export default class WorkflowStudio extends View {
 
     this.handle.focus();
     this.detectAgents(cx);
+    this.detectStack(cx); // also runs checkTools once the stack is known
+  }
+
+  // Picks the stack from marker files at the folder's root (Cargo.toml, go.mod, package.json, ...).
+  // Runs whenever the folder changes; the newest call wins, and picking a stack by hand overrides
+  // it until the folder changes again. A folder that does not exist yet (a new project) gets "general".
+  detectStack(cx, delayMs = 0) {
+    const gen = ++this.stackGen;
+    cx.spawn(async (cx) => {
+      if (delayMs) await cx.sleep(delayMs);
+      if (gen !== this.stackGen) return;
+      let target = null;
+      try { target = this.resolveTarget(this.folder); } catch { /* not a usable path yet */ }
+      let found = [];
+      if (target) {
+        const markers = [...new Set(Object.values(STACK_MARKERS).flat())];
+        const r = await runSh(STACK_PROBE_SH, [target, ...markers], { cwd: home(), timeout: 10000 }).catch(() => null);
+        if (r && r.code === 0) found = String(r.stdout).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      }
+      if (gen !== this.stackGen) return;
+      const origin = stackFromMarkers(found);
+      this.stackOrigin = origin;
+      const changed = origin.stack !== this.stack;
+      this.stack = origin.stack;
+      if (changed || this.tools.gen === 0) this.checkTools(cx);
+      else cx.notify();
+    });
+  }
+
+  pickStack(key, cx) {
+    this.stackGen++; // a probe still in flight must not undo the pick
+    this.stackOrigin = { manual: true };
+    this.stack = key;
     this.checkTools(cx);
+  }
+
+  stackNote() {
+    const o = this.stackOrigin;
+    if (!o) return "Looking at the project folder…";
+    if (o.manual) return "Chosen by you. Change the folder to detect it again.";
+    const label = (k) => (STACKS.find(([key]) => key === k) || [k, k])[1];
+    if (o.stacks.length > 1) {
+      return `Several stacks at the root (${o.found.join(", ")}): General, so the lead sets up the gates.`;
+    }
+    if (o.stack === "general") return "No project files yet: General. The lead sets up the gates once there is code.";
+    return `Detected ${label(o.stack)} from ${o.found.filter((f) => STACK_MARKERS[o.stack].includes(f)).join(", ")}.`;
   }
 
   // Looks up the tools the generated justfile needs for the chosen stack and rigor, in one sh call.
@@ -370,6 +440,7 @@ export default class WorkflowStudio extends View {
         this.folder = picked;
         this.folderInput.set_value(picked);
         this.error = null;
+        this.detectStack(cx);
         cx.notify();
       }
     });
@@ -777,6 +848,7 @@ export default class WorkflowStudio extends View {
               .children([activeSp && activeSp.folder ? secondaryBtn("use-active", `Use current space (${activeSp.name})`, t, (_e, cx) => {
                 this.folder = activeSp.folder;
                 this.folderInput.set_value(activeSp.folder);
+                this.detectStack(cx);
                 cx.notify();
               }, true) : null].filter(Boolean)))
             .child(h_flex().gap(8).items_center()
@@ -839,8 +911,9 @@ export default class WorkflowStudio extends View {
                   .border_1().border_color(on ? t.accent : t.border).bg(on ? t.selected : t.chrome)
                   .text_size(s.small).when(on, (el) => el.font_semibold())
                   .hover((st) => st.bg(on ? t.selected : t.hover)).on_mouse_down("left", stop)
-                  .on_click((_e, cx) => { this.stack = k; this.checkTools(cx); }).child(label);
-              }))))
+                  .on_click((_e, cx) => this.pickStack(k, cx)).child(label);
+              })))
+              .child(div().text_size(s.small).text_color(t.muted).child(this.stackNote())))
             .child(v_flex().flex_1().gap(6)
               .child(section("5 · RIGOR PROFILE"))
               .child(h_flex().gap(5).flex_wrap().children(RIGORS.map(([k, label]) => {
