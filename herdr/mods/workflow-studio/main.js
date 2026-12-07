@@ -48,7 +48,7 @@ const GIT_BASELINE_SH = 'cd "$1" || exit 1; b="$2"; shift 2; '
 
 // Updates. Releases are this repo's vX.Y.Z tags; MOD_VERSION must equal package.json's "version"
 // and the tag it ships in. Nothing reaches the network until the person clicks "Check for updates".
-const MOD_VERSION = "0.1.2";
+const MOD_VERSION = "0.1.3";
 const UPDATE_REPO = "dunhlee/Agents_Workflow";
 const RELEASE_TAG_RE = /^v(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/;
 
@@ -99,7 +99,8 @@ function updateArgv(tag, isWin) {
   const raw = `https://raw.githubusercontent.com/${UPDATE_REPO}/${tag}`;
   if (isWin) {
     const script = "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; "
-      + `$env:WORKFLOW_STUDIO_REF = '${tag}'; irm ${raw}/install.ps1 | iex`;
+      // TrimStart: a BOM in a release's install.ps1 would reach iex as text and break its parse.
+      + `$env:WORKFLOW_STUDIO_REF = '${tag}'; (irm ${raw}/install.ps1).TrimStart([char]0xFEFF) | iex`;
     return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", psEncodedCommand(script)];
   }
   return ["sh", "-c", `curl -fsSL ${raw}/install.sh | WORKFLOW_STUDIO_REF=${tag} sh`];

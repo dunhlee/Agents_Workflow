@@ -1,9 +1,11 @@
-﻿<#
+<#
 .SYNOPSIS
     One-line installer for Workflow Studio inside Herdr (Windows).
     Works both locally (`.\install.ps1`) and remotely via PowerShell:
       irm https://raw.githubusercontent.com/<owner>/<repo>/main/install.ps1 | iex
 #>
+# Keep this file plain ASCII with no BOM: `irm | iex` hands a BOM to the parser as text, which breaks the
+# opening comment block (and Windows PowerShell 5.1 reads a BOM-less file as ANSI, so no UTF-8 either).
 # Everything runs in a child scope so `irm | iex` leaves no variables or $ErrorActionPreference = "Stop"
 # behind in the caller's PowerShell session.
 & {
@@ -71,7 +73,7 @@ try {
             throw "Invalid WORKFLOW_STUDIO_REPO ('$RepoSlug') or WORKFLOW_STUDIO_REF ('$RepoRef')."
         }
         $url = "https://codeload.github.com/$RepoSlug/tar.gz/$RepoRef"
-        Write-Host "Downloading Workflow Studio from github.com/$RepoSlug ($RepoRef)…" -ForegroundColor Cyan
+        Write-Host "Downloading Workflow Studio from github.com/$RepoSlug ($RepoRef)..." -ForegroundColor Cyan
         Invoke-WebRequest -Uri $url -OutFile $tarPath -UseBasicParsing
         tar.exe -xzf $tarPath -C $tempDir
         $extractedMod = Get-ChildItem -Path $tempDir -Directory | Select-Object -First 1 | ForEach-Object {
@@ -100,7 +102,7 @@ if ($checkCode -ne 0) {
 Write-Host "[OK] Installed Workflow Studio GUI mod into $modDst" -ForegroundColor Green
 
 if (-not (Get-Process -Name "herdr-app" -ErrorAction SilentlyContinue)) {
-    Write-Host "Starting Herdr…" -ForegroundColor Cyan
+    Write-Host "Starting Herdr..." -ForegroundColor Cyan
     Start-Process -FilePath $herdrCmd.Source
 }
 
@@ -128,6 +130,6 @@ if ($ready) {
 if ($opened) {
     Write-Host "[OK] Opened Workflow Studio inside Herdr!" -ForegroundColor Green
 } else {
-    Write-Host "[!] Open Herdr and press Ctrl+Shift+P -> 'Workflow Studio: New / Setup Project…'" -ForegroundColor Yellow
+    Write-Host "[!] Open Herdr and press Ctrl+Shift+P -> 'Workflow Studio: New / Setup Project...'" -ForegroundColor Yellow
 }
 }
