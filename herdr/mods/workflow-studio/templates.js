@@ -196,28 +196,36 @@ export function gateTools(stack, rigor) {
   return keys;
 }
 
-// One script that installs every given tool that has an install command, or "" if none does.
-// Each step runs even if an earlier one failed, so one bad install doesn't block the rest.
-export function toolInstallScript(keys, isWindows) {
-  const steps = keys.map((k) => GATE_TOOLS[k]).filter((tl) => tl && (isWindows ? tl.win : tl.unix));
-  if (steps.length === 0) return "";
-  const done = "Done. If Workflow Studio still lists a tool as missing, restart Herdr so it sees the new PATH.";
-  if (isWindows) {
-    return steps.map((tl) => "Write-Host '==> " + tl.label + "' -ForegroundColor Cyan\n" + tl.win).join("\n")
-      + "\nWrite-Host '" + done + "' -ForegroundColor Green\n";
-  }
-  return steps.map((tl) => "echo '==> " + tl.label + "'\n" + tl.unix).join("\n") + "\necho '" + done + "'\n";
-}
+// Windows: put Git for Windows' bin/ (sh.exe, needed by the wizard and the generated justfile) on the
+// *User* PATH. Reads the raw registry value so %VAR% entries and the REG_EXPAND_SZ type survive (the
+// [Environment] Get/Set pair would expand them and rewrite the value as REG_SZ), then nudges running
+// apps to reload the environment. Does nothing when Git isn't installed or the entry is already there.
+export const ADD_GIT_SH_TO_USER_PATH_PS = [
+  "$git = (Get-Command git -ErrorAction SilentlyContinue).Source; if (-not $git) { return }",
+  "$bin = Join-Path (Split-Path (Split-Path $git -Parent) -Parent) 'bin'",
+  "if (-not (Test-Path -LiteralPath (Join-Path $bin 'sh.exe'))) { return }",
+  "$k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",
+  "$added = $false",
+  "try {",
+  "  $raw = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
+  "  $parts = @($raw -split ';' | Where-Object { $_ })",
+  "  if (-not ($parts | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\\') -ieq $bin.TrimEnd('\\') })) {",
+  "    $k.SetValue('Path', (($parts + $bin) -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString); $added = $true",
+  "  }",
+  "} finally { $k.Close() }",
+  "if ($added) { [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', '1', 'User'); [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', $null, 'User') }",
+].join("\n");
 
 // Agent CLIs the wizard can install, each with its vendor's own standalone installer (none needs
 // Node.js), then the CLI's sign-in. Each installer puts its binary in a per-user folder.
+// `interactive`: the sign-in starts the agent itself, which the person quits to carry on.
 export const AGENT_INSTALLERS = {
   claude: {
     label: "Claude Code", bin: "claude", login: "claude auth login",
     win: "https://claude.ai/install.ps1", unix: "curl -fsSL https://claude.ai/install.sh | bash",
   },
   antigravity: {
-    label: "Antigravity", bin: "agy", login: "agy",
+    label: "Antigravity", bin: "agy", login: "agy", interactive: true,
     win: "https://antigravity.google/cli/install.ps1", unix: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
   },
   codex: {
@@ -227,34 +235,86 @@ export const AGENT_INSTALLERS = {
 };
 AGENT_INSTALLERS.agy = AGENT_INSTALLERS.antigravity;
 
-// The script for an install tab: the installer, then the sign-in when the new binary can be found.
-// Herdr itself keeps the PATH it started with, so the closing line asks for a restart.
-export function agentInstallScript(key, isWindows) {
-  const a = AGENT_INSTALLERS[key];
-  if (!a) return "";
-  const done = "Done. Restart Herdr so it finds " + a.bin + ", then reopen Workflow Studio and click Verify Sign-In.";
+// Per-user folders the installers above (and cargo, Homebrew) put programs in. A tab started
+// before an install doesn't have them yet, so the setup script adds them itself.
+export const UNIX_EXTRA_PATH = ["$HOME/.local/bin", "$HOME/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin"];
+
+// One script for a setup tab: installs the given gate tools (Git first), then the given agent CLIs,
+// then signs in to the given agents (one that starts itself to sign in goes last), and finally
+// reopens Workflow Studio, which reads the new PATH on its own: no Herdr restart.
+// Each step runs even if an earlier one failed, so one bad install doesn't block the rest.
+// Returns "" when there is nothing to do.
+export function setupScript({ tools = [], install = [], signIn = [] }, isWindows) {
+  const toolSteps = tools.map((k) => GATE_TOOLS[k]).filter((tl) => tl && (isWindows ? tl.win : tl.unix));
+  const uniq = (keys) => [...new Set(keys.map((k) => AGENT_INSTALLERS[k]).filter(Boolean))];
+  const installs = uniq(install).filter((a) => (isWindows ? a.win : a.unix));
+  const logins = uniq(signIn).sort((a, b) => Number(!!a.interactive) - Number(!!b.interactive));
+  if (toolSteps.length + installs.length + logins.length === 0) return "";
+
   if (isWindows) {
-    return [
-      "Write-Host '==> Installing " + a.label + "' -ForegroundColor Cyan",
-      // A child scope keeps the installer's StrictMode and $ErrorActionPreference out of this script.
-      "try { & { irm " + a.win + " | iex } } catch { Write-Host \"Install failed: $_\" -ForegroundColor Red }",
-      "$env:Path = @([Environment]::GetEnvironmentVariable('Path', 'User'), [Environment]::GetEnvironmentVariable('Path', 'Machine'),"
-        + " (Join-Path $HOME '.local\\bin'), (Join-Path $env:LOCALAPPDATA 'agy\\bin')) -join ';'",
-      "if (Get-Command " + a.bin + " -ErrorAction SilentlyContinue) { Write-Host '==> Signing in' -ForegroundColor Cyan; " + a.login + " } "
-        + "else { Write-Host '" + a.bin + " is not on PATH yet.' -ForegroundColor Yellow }",
-      "Write-Host '" + done + "' -ForegroundColor Green",
+    const lines = [
+      "$ErrorActionPreference = 'Continue'",
+      // Herdr gives new tabs the current user and system PATH; this re-reads it after each install.
+      "function Update-WfPath { $env:Path = @([Environment]::GetEnvironmentVariable('Path', 'Machine'), "
+        + "[Environment]::GetEnvironmentVariable('Path', 'User'), (Join-Path $HOME '.local\\bin'), "
+        + "(Join-Path $env:LOCALAPPDATA 'agy\\bin'), (Join-Path $env:LOCALAPPDATA 'Microsoft\\WinGet\\Links')) -join ';' }",
+    ];
+    for (const tl of toolSteps) {
+      lines.push("Write-Host '==> Installing " + tl.label + "' -ForegroundColor Cyan", tl.win, "Update-WfPath");
+      if (tl === GATE_TOOLS.git) lines.push("& { " + ADD_GIT_SH_TO_USER_PATH_PS + " }", "Update-WfPath");
+    }
+    for (const a of installs) {
+      lines.push(
+        "Write-Host '==> Installing " + a.label + "' -ForegroundColor Cyan",
+        // A child scope keeps the installer's StrictMode and $ErrorActionPreference out of this script.
+        "try { & { irm " + a.win + " | iex } } catch { Write-Host \"Install failed: $_\" -ForegroundColor Red }",
+        "Update-WfPath",
+      );
+    }
+    for (const a of logins) {
+      lines.push(
+        "if (Get-Command " + a.bin + " -ErrorAction SilentlyContinue) { Write-Host '==> Signing in to " + a.label + "' -ForegroundColor Cyan; "
+          + (a.interactive ? "Write-Host 'Sign in, then quit " + a.label + " to carry on.' -ForegroundColor Yellow; " : "")
+          + a.login + " } else { Write-Host '" + a.bin + " was not found: its install above did not finish.' -ForegroundColor Yellow }",
+      );
+    }
+    lines.push(
+      "Write-Host ''",
+      "Write-Host 'Done. Press Enter to go back to Workflow Studio.' -ForegroundColor Green",
+      "[void][Console]::ReadLine()",
+      // mod.open toggles, so open the wizard only if it isn't showing already.
+      "$open = $false; try { $open = ((herdr-app status | Out-String | ConvertFrom-Json).overlays | ConvertTo-Json -Depth 8 -Compress) -match 'workflow-studio' } catch { }",
+      // powershell.exe is Windows PowerShell 5.1, which passes a native argument's quotes unescaped.
+      "if (-not $open) { herdr-app do mod.open '{\\\"name\\\":\\\"workflow-studio\\\"}' | Out-Null; "
+        + "if ($LASTEXITCODE -ne 0) { Write-Host 'Press Ctrl+Shift+P -> Workflow Studio to reopen it.' } }",
       "",
-    ].join("\n");
+    );
+    return lines.join("\n");
   }
-  return [
-    "echo '==> Installing " + a.label + "'",
-    a.unix,
-    "PATH=\"$HOME/.local/bin:$PATH\"; export PATH",
-    "if command -v " + a.bin + " >/dev/null 2>&1; then echo '==> Signing in'; " + a.login + "; "
-      + "else echo '" + a.bin + " is not on PATH yet.'; fi",
-    "echo '" + done + "'",
+
+  const lines = [
+    "wf_path() { PATH=\"" + UNIX_EXTRA_PATH.join(":") + ":$PATH\"; export PATH; hash -r 2>/dev/null; }",
+    "wf_path",
+  ];
+  for (const tl of toolSteps) lines.push("echo '==> Installing " + tl.label + "'", tl.unix, "wf_path");
+  for (const a of installs) lines.push("echo '==> Installing " + a.label + "'", a.unix, "wf_path");
+  for (const a of logins) {
+    lines.push(
+      "if command -v " + a.bin + " >/dev/null 2>&1; then echo '==> Signing in to " + a.label + "'; "
+        + (a.interactive ? "echo 'Sign in, then quit " + a.label + " to carry on.'; " : "")
+        + a.login + "; else echo '" + a.bin + " was not found: its install above did not finish.'; fi",
+    );
+  }
+  lines.push(
+    "echo",
+    "printf 'Done. Press Enter to go back to Workflow Studio. '; read -r _ || true",
+    // mod.open toggles, so open the wizard only if it isn't showing already.
+    "if herdr-app status 2>/dev/null | tr -d '\\n' | grep -q '\"overlays\": *\\[[^]]*workflow-studio'; then :; "
+      + "elif ! herdr-app do mod.open '{\"name\":\"workflow-studio\"}' >/dev/null 2>&1; then "
+      + "echo 'Press Cmd/Ctrl+Shift+P -> Workflow Studio to reopen it.'; fi",
     "",
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 // Marker written into generated text files. Overwrite mode only deletes obsolete files that carry

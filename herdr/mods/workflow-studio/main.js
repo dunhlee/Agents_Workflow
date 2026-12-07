@@ -3,13 +3,14 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import {
-  exec, hc, home, checking, spaces, knownAgents, pickFolder, run,
+  exec, hc, home, checking, spaces, knownAgents, pickFolder, run, shared, setShared,
   openOverlay, closeOverlay, notify, theme, settings, window as appWindow, props as blockProps,
 } from "herdr";
 import {
   STACKS, RIGORS, workerTierHint, commandForAgent, leadArgvForAgent,
   buildHerdrTemplates, buildProjectFiles, GENERATED_MARKER, templatePrefix, templateNames,
-  GATE_TOOLS, JUST_MIN_VERSION, gateTools, toolInstallScript, AGENT_INSTALLERS, agentInstallScript,
+  GATE_TOOLS, JUST_MIN_VERSION, gateTools, AGENT_INSTALLERS, setupScript,
+  ADD_GIT_SH_TO_USER_PATH_PS, UNIX_EXTRA_PATH,
 } from "./templates.js";
 import { STATUS_LEDGER_MD } from "./protocols.js";
 
@@ -50,9 +51,12 @@ const GIT_BASELINE_SH = 'cd "$1" || exit 1; b="$2"; shift 2; '
   + 'git rev-parse -q --verify HEAD >/dev/null && exit 0; '
   + 'git add -- "$@" && git commit -q -m "chore: bootstrap multi-agent workflow"';
 
-// Prints "<bin>\t1" (on PATH) or "<bin>\t0" for each argument, then "just-version\t<just --version>".
-const TOOL_PROBE_SH = 'for b in "$@"; do if command -v "$b" >/dev/null 2>&1; then printf "%s\\t1\\n" "$b"; '
-  + 'else printf "%s\\t0\\n" "$b"; fi; done; '
+// Prints "<bin>\t<found>\t<found by Herdr's terminals>" (1 or 0) for each argument, then
+// "just-version\t<just --version>". The second answer uses the PATH the core started with
+// ($WF_CORE_PATH, see runSh), which differs only on macOS/Linux after an install.
+const TOOL_PROBE_SH = 'for b in "$@"; do if command -v "$b" >/dev/null 2>&1; then f=1; else f=0; fi; '
+  + 'if ( PATH=$WF_CORE_PATH; command -v "$b" ) >/dev/null 2>&1; then c=1; else c=0; fi; '
+  + 'printf "%s\\t%s\\t%s\\n" "$b" "$f" "$c"; done; '
   + 'printf "just-version\\t%s\\n" "$(just --version 2>/dev/null | head -n 1)"';
 
 // Exit 3 when the existing file "$1" does not mention "$2" (a project generated before per-project
@@ -138,42 +142,104 @@ function updateArgv(tag, isWin) {
   return ["sh", "-c", `curl -fsSL ${raw}/install.sh | WORKFLOW_STUDIO_REF=${tag} sh`];
 }
 
-// Windows: put Git for Windows' bin/ (sh.exe, needed by the generated justfile) on the *User* PATH.
-// Reads the raw registry value so %VAR% entries and the REG_EXPAND_SZ type survive (the
-// [Environment] Get/Set pair would expand them and rewrite the value as REG_SZ), then nudges
-// running apps to reload the environment.
-const ADD_GIT_SH_TO_USER_PATH_PS = [
-  "$git = (Get-Command git -ErrorAction SilentlyContinue).Source; if (-not $git) { exit 0 }",
-  "$bin = Join-Path (Split-Path (Split-Path $git -Parent) -Parent) 'bin'",
-  "if (-not (Test-Path -LiteralPath (Join-Path $bin 'sh.exe'))) { exit 0 }",
-  "$k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",
-  "try {",
-  "  $raw = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
-  "  $parts = @($raw -split ';' | Where-Object { $_ })",
-  "  if ($parts | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\\') -ieq $bin.TrimEnd('\\') }) { exit 0 }",
-  "  $k.SetValue('Path', (($parts + $bin) -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)",
-  "} finally { $k.Close() }",
-  "[Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', '1', 'User'); [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', $null, 'User')",
-].join("\n");
-
 // Windows passes argv as one command line. An argument without a space or tab goes unquoted, and
 // the MSYS runtime behind Git's sh.exe then splits it on newlines and expands globs in it ("*.lcov"
 // became matching file names). So every argument is sent with one leading space, which forces
 // quoting, and this prologue strips it again before the script runs. Harmless on macOS/Linux.
-const ARGV_PROLOGUE = 'n=$#; while [ "$n" -gt 0 ]; do a=$1; shift; set -- "$@" "${a# }"; n=$((n-1)); done; ';
+// It then keeps the PATH the program started with as $WF_CORE_PATH and puts the folders in the
+// first argument (macOS/Linux: the login shell's current PATH, see freshPath) in front of it.
+const ARGV_PROLOGUE = 'n=$#; while [ "$n" -gt 0 ]; do a=$1; shift; set -- "$@" "${a# }"; n=$((n-1)); done; '
+  + 'WF_CORE_PATH=$PATH; if [ -n "$1" ]; then PATH="$1:$PATH"; export PATH; fi; shift; ';
 
-// Cross-platform POSIX shell locator (native sh on macOS/Linux; Git for Windows bin/sh.exe on Windows).
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+// Base64 (as `hc exec --json` prints a program's output) to text, read as UTF-8.
+function b64ToText(s) {
+  const bytes = [];
+  let buf = 0;
+  let bits = 0;
+  for (const ch of String(s || "")) {
+    const v = B64.indexOf(ch);
+    if (v < 0) continue;
+    buf = ((buf << 6) | v) & 0xffffff;
+    bits += 6;
+    if (bits >= 8) { bits -= 8; bytes.push((buf >> bits) & 255); }
+  }
+  let out = "";
+  for (let i = 0; i < bytes.length;) {
+    const b = bytes[i];
+    const n = b < 0x80 ? 1 : (b >= 0xf0 ? 4 : (b >= 0xe0 ? 3 : (b >= 0xc0 ? 2 : 1)));
+    let cp = n === 1 ? (b < 0x80 ? b : 0xfffd) : (b & (0xff >> (n + 1)));
+    for (let j = 1; j < n; j++) cp = (cp << 6) | ((bytes[i + j] || 0) & 63);
+    out += String.fromCodePoint(cp > 0x10ffff ? 0xfffd : cp);
+    i += n;
+  }
+  return out;
+}
+
+// Runs a program the way Herdr's terminals run it: through herdr-core (`hc exec`). Herdr itself
+// keeps the environment it started with, but on Windows the core gives every program it starts
+// the current user and system environment, so a tool installed a minute ago is found without
+// restarting anything. Falls back to Herdr's own exec when hc can't be used. Rejects, like exec,
+// when the program can't be started.
+async function sysExec(bin, args = [], options = {}) {
+  const cwd = (options && options.cwd) || home();
+  const timeoutMs = (options && options.timeout) || 30000;
+  const secs = Math.min(600, Math.max(1, Math.ceil(timeoutMs / 1000)));
+  let j = null;
+  try {
+    const r = await hc(["exec", "--json", "--cwd", cwd, "--timeout", String(secs), "--", bin, ...args.map(String)]);
+    j = JSON.parse(r.stdout);
+  } catch {
+    j = null;
+  }
+  if (j && j.error) {
+    if (j.error.kind === "spawn_failed") throw new Error(j.error.message || `cannot start ${bin}`);
+    j = null;
+  }
+  if (!j || typeof j.stdout !== "string") return exec(bin, args, { cwd, timeout: timeoutMs });
+  return {
+    code: j.timed_out ? 124 : (typeof j.code === "number" ? j.code : 1),
+    stdout: b64ToText(j.stdout),
+    stderr: b64ToText(j.stderr),
+  };
+}
+
+// macOS/Linux: the PATH a login shell has now, plus the folders installers use. herdr-core reads
+// the login PATH once, when it starts, so after an install it can lag behind; this is what the
+// checks use instead. "" on Windows, where the core's own PATH is always current.
+let freshPathPromise = null;
+function freshPath(isWin) {
+  if (isWin) return Promise.resolve("");
+  if (!freshPathPromise) {
+    freshPathPromise = (async () => {
+      const script = 'p=$("${SHELL:-/bin/sh}" -l -c \'printf "\\n__WF_PATH__%s" "$PATH"\' </dev/null 2>/dev/null); '
+        + 'p=${p##*__WF_PATH__}; for d in ' + UNIX_EXTRA_PATH.map((d) => `"${d}"`).join(" ")
+        + '; do [ -d "$d" ] && p="$d${p:+:$p}"; done; printf "%s" "$p"';
+      const r = await exec("sh", ["-c", script], { cwd: home(), timeout: 10000 }).catch(() => null);
+      return r && r.code === 0 ? String(r.stdout).trim() : "";
+    })();
+  }
+  return freshPathPromise;
+}
+function forgetFreshPath() {
+  freshPathPromise = null;
+}
+
+// Runs a POSIX sh script with its arguments ("$1"...): native sh on macOS/Linux, Git for Windows'
+// bin/sh.exe on Windows (found through git when sh itself isn't on PATH).
 let cachedSh = null;
 async function runSh(script, args = [], options = undefined) {
-  const argv = ["-c", ARGV_PROLOGUE + script, "wf", ...args.map((a) => " " + String(a))];
-  const tryExec = (bin) => exec(bin, argv, options);
+  const isWin = /^[A-Za-z]:[\\/]/.test(home());
+  const argv = ["-c", ARGV_PROLOGUE + script, "wf", ...[await freshPath(isWin), ...args].map((a) => " " + String(a))];
+  const tryExec = (bin) => sysExec(bin, argv, options);
   if (cachedSh) return tryExec(cachedSh);
   try {
     const r = await tryExec("sh");
     cachedSh = "sh";
     return r;
   } catch (err) {
-    const git = await exec("git", ["--exec-path"]).catch(() => null);
+    const git = await sysExec("git", ["--exec-path"]).catch(() => null);
     const out = (git && git.code === 0) ? git.stdout.trim().replace(/\\/g, "/") : "";
     const m = /^([A-Za-z]:\/.*)\/[^/]+\/libexec\/git-core\/?$/.exec(out);
     if (!m) throw err;
@@ -181,6 +247,10 @@ async function runSh(script, args = [], options = undefined) {
     return tryExec(cachedSh);
   }
 }
+
+// What the wizard remembers while a setup tab runs, so it reopens as the person left it.
+const DRAFT_KEY = "workflow-studio.draft";
+const DRAFT_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 
 const stop = (_e, cx) => cx.stop_propagation();
 
@@ -251,12 +321,65 @@ export default class WorkflowStudio extends View {
     this.update = { state: "idle", tag: null }; // idle | checking | current | available | error
     // Gate toolchain: keys being shown, and per key "ok" | "missing" | "old" | "unknown".
     this.tools = { keys: gateTools(this.stack, this.rigor), status: {}, checking: false, gen: 0 };
+    // Per binary (gate tools and installable agents): { found, core }. `core` is whether Herdr's
+    // terminals find it too; only macOS/Linux can differ, until herdr-core restarts.
+    this.bins = {};
+    this.coreRestart = { state: "idle", live: 0 }; // idle | confirm | running
 
     if (checking()) return;
 
+    forgetFreshPath(); // installs may have happened since the wizard last ran
+    const draft = this.restoreDraft();
+    this.restored = !!draft;
+
     this.handle.focus();
     this.detectAgents(cx);
-    this.detectStack(cx); // also runs checkTools once the stack is known
+    if (this.stackOrigin && this.stackOrigin.manual) this.checkTools(cx);
+    else this.detectStack(cx); // also runs checkTools once the stack is known
+    if (draft && draft.autoVerify) {
+      this.saveDraft(false);
+      this.verifyAccounts(cx);
+    }
+  }
+
+  // Restores the choices saved when a setup tab was opened (see runSetup). Returns the draft, or null.
+  restoreDraft() {
+    let d = null;
+    try { d = shared(DRAFT_KEY); } catch { d = null; }
+    if (!d || typeof d !== "object" || d.v !== 1 || !(Date.now() - Number(d.savedAt) < DRAFT_MAX_AGE_MS)) return null;
+    const str = (x) => (typeof x === "string" && x ? x : null);
+    if (str(d.folder)) {
+      this.folder = d.folder;
+      this.folderInput.set_value(d.folder);
+    }
+    this.leadAgent = str(d.leadAgent) || this.leadAgent;
+    this.workerAgent = str(d.workerAgent) || this.workerAgent;
+    this.splitTiers = !!d.splitTiers;
+    const tiers = d.tierAgents || {};
+    this.tierAgents = { t1: str(tiers.t1) || this.workerAgent, t2: str(tiers.t2) || this.workerAgent, t3: str(tiers.t3) || this.workerAgent };
+    if (RIGORS.some(([k]) => k === d.rigor)) this.rigor = d.rigor;
+    if (str(d.stack) && STACKS.some(([k]) => k === d.stack)) {
+      this.stack = d.stack;
+      this.stackOrigin = { manual: true };
+    }
+    this.overwrite = !!d.overwrite;
+    return d;
+  }
+
+  saveDraft(autoVerify) {
+    setShared(DRAFT_KEY, {
+      v: 1,
+      savedAt: Date.now(),
+      folder: this.folder,
+      leadAgent: this.leadAgent,
+      workerAgent: this.workerAgent,
+      splitTiers: this.splitTiers,
+      tierAgents: { ...this.tierAgents },
+      stack: this.stackOrigin && this.stackOrigin.manual ? this.stack : null,
+      rigor: this.rigor,
+      overwrite: this.overwrite,
+      autoVerify: !!autoVerify,
+    });
   }
 
   // Picks the stack from marker files at the folder's root (Cargo.toml, go.mod, package.json, ...).
@@ -304,50 +427,60 @@ export default class WorkflowStudio extends View {
     return `Detected ${label(o.stack)} from ${o.found.filter((f) => STACK_MARKERS[o.stack].includes(f)).join(", ")}.`;
   }
 
-  // Looks up the tools the generated justfile needs for the chosen stack and rigor, in one sh call.
-  // Herdr's own PATH is what is checked, so a tool installed since Herdr started may need a restart.
+  // Looks up the tools the generated justfile needs for the chosen stack and rigor, and the agent
+  // CLIs the wizard can install, in one sh call. It reads the PATH as it is now (see runSh), so a
+  // tool installed a minute ago is found without restarting Herdr.
   checkTools(cx) {
     const keys = gateTools(this.stack, this.rigor);
+    const agentBins = [...new Set(Object.values(AGENT_INSTALLERS).map((a) => a.bin))];
     const gen = this.tools.gen + 1;
     this.tools = { keys, status: {}, checking: true, gen };
     cx.notify();
     cx.spawn(async (cx) => {
       const status = {};
+      const bins = {};
+      const probeBins = [...new Set([...keys.map((k) => GATE_TOOLS[k].bin), ...agentBins])];
       try {
-        const r = await runSh(TOOL_PROBE_SH, keys.map((k) => GATE_TOOLS[k].bin), { cwd: home(), timeout: 20000 })
-          .catch((err) => (this.isWindows() ? this.probeToolsWithoutSh(keys) : Promise.reject(err)));
-        const found = {};
+        const r = await runSh(TOOL_PROBE_SH, probeBins, { cwd: home(), timeout: 20000 })
+          .catch((err) => (this.isWindows() ? this.probeToolsWithoutSh(probeBins) : Promise.reject(err)));
         let justVersion = null;
         for (const line of String(r.stdout).split(/\r?\n/)) {
-          const [name, value = ""] = line.split("\t");
+          const [name, value = "", core] = line.split("\t");
           if (name === "just-version") {
             const m = /(\d+)\.(\d+)\.(\d+)/.exec(value);
             justVersion = m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
           } else if (name) {
-            found[name] = value.trim() === "1";
+            const found = value.trim() === "1";
+            bins[name] = { found, core: core === undefined ? found : core.trim() === "1" };
           }
         }
-        for (const k of keys) status[k] = found[GATE_TOOLS[k].bin] ? "ok" : "missing";
+        for (const k of keys) status[k] = bins[GATE_TOOLS[k].bin] && bins[GATE_TOOLS[k].bin].found ? "ok" : "missing";
         if (status.just === "ok" && justVersion && compareVersions(justVersion, JUST_MIN_VERSION) < 0) status.just = "old";
       } catch {
         for (const k of keys) status[k] = "unknown";
       }
       if (gen !== this.tools.gen) return; // stack or rigor changed meanwhile; a newer check is running
       this.tools = { keys, status, checking: false, gen };
+      this.bins = bins;
       cx.notify();
     });
   }
 
+  // "Re-check": reads the PATH again before looking.
+  recheck(cx) {
+    forgetFreshPath();
+    this.checkTools(cx);
+  }
+
   // Windows without Git has no sh to run TOOL_PROBE_SH, so look the tools up with where.exe instead
   // and answer in the same format. This is how a missing Git shows up as missing, with its install.
-  async probeToolsWithoutSh(keys) {
+  async probeToolsWithoutSh(bins) {
     const lines = [];
-    for (const k of keys) {
-      const bin = GATE_TOOLS[k].bin;
-      const r = await exec("where.exe", [bin]).catch(() => null);
+    for (const bin of bins) {
+      const r = await sysExec("where.exe", [bin]).catch(() => null);
       lines.push(`${bin}\t${r && r.code === 0 ? 1 : 0}`);
     }
-    const jv = await exec("just", ["--version"]).catch(() => null);
+    const jv = await sysExec("just", ["--version"]).catch(() => null);
     lines.push(`just-version\t${jv && jv.code === 0 ? String(jv.stdout).split(/\r?\n/)[0] : ""}`);
     return { code: 0, stdout: lines.join("\n") + "\n", stderr: "" };
   }
@@ -362,16 +495,97 @@ export default class WorkflowStudio extends View {
     return this.missingTools().filter((k) => (isWin ? GATE_TOOLS[k].win : GATE_TOOLS[k].unix));
   }
 
-  // Runs the installs in their own tab, where the output (and any winget or brew prompt) stays visible.
-  installMissingTools() {
+  // The chosen agents (lead and every tier), each once.
+  chosenAgents() {
+    const roles = this.activeRoles();
+    return [...new Set([roles.lead, roles.t1, roles.t2, roles.t3])];
+  }
+
+  // True when the agent's CLI is known to be missing: from Verify Sign-In, else from the PATH
+  // check, else from Herdr's own (cached) agent list.
+  agentMissing(k) {
+    const auth = this.authState[k];
+    if (auth === "not_installed") return true;
+    if (auth === "ok" || auth === "needs_login") return false;
+    const inst = AGENT_INSTALLERS[k];
+    if (inst && this.bins[inst.bin]) return !this.bins[inst.bin].found;
+    const prog = this.programMap[k];
+    return prog ? prog.installed === false : false;
+  }
+
+  // What one "Install everything" tab would do now: the missing gate tools that have a one-line
+  // install, the chosen agents that are missing, and sign-ins for those and any that need one.
+  setupItems() {
+    const tools = this.tools.checking ? [] : this.installableTools();
+    const agents = this.chosenAgents().filter((k) => AGENT_INSTALLERS[k]);
+    const install = agents.filter((k) => this.agentMissing(k));
+    const signIn = [...install, ...agents.filter((k) => this.authState[k] === "needs_login")];
+    return { tools, install, signIn };
+  }
+
+  // Runs installs and sign-ins in a tab of their own, where the output (and any winget, brew or
+  // browser prompt) stays visible. The wizard remembers its choices first: the tab reopens it at the
+  // end, and it then checks the PATH again and verifies sign-ins without a Herdr restart.
+  // Runs in an explicit shell: the tab's default shell may be Windows PowerShell 5.1, which rejects `&&`.
+  runSetup(items, tabName) {
     const isWin = this.isWindows();
-    const script = toolInstallScript(this.installableTools(), isWin);
+    const script = setupScript(items, isWin);
     if (!script) return;
     const argv = isWin
       ? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", psEncodedCommand(script)]
       : ["sh", "-c", script];
-    run("tab.new", { name: "install-gate-tools", argv });
+    this.saveDraft(true);
+    run("tab.new", { name: tabName, argv });
     this.close();
+  }
+
+  installMissingTools() {
+    this.runSetup({ tools: this.installableTools() }, "install-gate-tools");
+  }
+
+  // Agents installed after herdr-core started that its terminals don't find yet (macOS/Linux only).
+  staleForCore() {
+    if (this.isWindows()) return [];
+    const names = [];
+    for (const k of this.tools.keys) {
+      const b = this.bins[GATE_TOOLS[k].bin];
+      if (b && b.found && !b.core) names.push(GATE_TOOLS[k].label);
+    }
+    for (const k of this.chosenAgents()) {
+      const inst = AGENT_INSTALLERS[k];
+      const b = inst && this.bins[inst.bin];
+      if (b && b.found && !b.core) names.push(inst.label);
+    }
+    return [...new Set(names)];
+  }
+
+  // Restarts herdr-core so it reads the login PATH again. `hc server restart` would keep the old
+  // environment, so this stops and starts it. Running terminals end, so when there are any the first
+  // click only asks.
+  restartCore(cx) {
+    if (this.coreRestart.state === "running") return;
+    cx.spawn(async (cx) => {
+      if (this.coreRestart.state !== "confirm") {
+        const st = await hc(["server", "status", "--json"]).then((r) => JSON.parse(r.stdout)).catch(() => null);
+        const live = st && typeof st.live === "number" ? st.live : 0;
+        if (live > 0) {
+          this.coreRestart = { state: "confirm", live };
+          cx.notify();
+          return;
+        }
+      }
+      this.coreRestart = { state: "running", live: 0 };
+      cx.notify();
+      try {
+        await hc(["server", "stop"]);
+        const r = await hc(["server", "start"]);
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout || `hc exited ${r.code}`).trim());
+      } catch (e) {
+        notify({ title: "Couldn't restart herdr-core", body: String((e && e.message) ? e.message : e).slice(0, 300), level: "warning" });
+      }
+      this.coreRestart = { state: "idle", live: 0 };
+      this.recheck(cx);
+    });
   }
 
   detectAgents(cx) {
@@ -398,7 +612,7 @@ export default class WorkflowStudio extends View {
         this.installedAgents = installed;
 
         const keys = installed.map((a) => a.key);
-        if (keys.length > 0) {
+        if (keys.length > 0 && !this.restored) {
           const prefLead = keys.includes("antigravity") ? "antigravity"
             : (keys.includes("gemini") ? "gemini" : keys[0]);
           const prefWorker = keys.includes("claude") ? "claude" : keys[0];
@@ -514,6 +728,11 @@ export default class WorkflowStudio extends View {
   }
 
   openSignInTab(agentKey) {
+    if (AGENT_INSTALLERS[agentKey]) {
+      this.runSetup({ signIn: [agentKey] }, `login-${agentKey}`);
+      return;
+    }
+    this.saveDraft(true);
     const prog = this.programMap[agentKey];
     let argv;
     if (agentKey === "claude") argv = ["claude", "auth", "login"];
@@ -523,18 +742,9 @@ export default class WorkflowStudio extends View {
     this.close();
   }
 
-  // Installs the agent CLI with its vendor's own installer, then signs in, in a tab of its own where
-  // any prompt stays visible. Runs in an explicit shell: the tab's default shell may be Windows
-  // PowerShell 5.1, which rejects `&&`.
+  // Installs the agent CLI with its vendor's own installer, then signs in.
   openInstallTab(agentKey) {
-    const isWin = this.isWindows();
-    const script = agentInstallScript(agentKey, isWin);
-    if (!script) return;
-    const argv = isWin
-      ? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", psEncodedCommand(script)]
-      : ["sh", "-c", script];
-    run("tab.new", { name: `install-${agentKey}`, argv });
-    this.close();
+    this.runSetup({ install: [agentKey], signIn: [agentKey] }, `install-${agentKey}`);
   }
 
   // Asks GitHub (through git, which the workflow needs anyway) for the release tags.
@@ -544,7 +754,7 @@ export default class WorkflowStudio extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("git", ["-c", "credential.interactive=never", "ls-remote", "--tags", "--refs",
+        const r = await sysExec("git", ["-c", "credential.interactive=never", "ls-remote", "--tags", "--refs",
           `https://github.com/${UPDATE_REPO}.git`], { cwd: home(), timeout: 20000 });
         if (r.code !== 0) throw new Error((r.stderr || r.stdout || `git exited ${r.code}`).trim());
         const tag = latestReleaseTag(r.stdout);
@@ -638,7 +848,7 @@ export default class WorkflowStudio extends View {
         // 0. Every step below runs under sh, which Windows gets from Git for Windows.
         if (!(await runSh("exit 0").then((r) => r.code === 0).catch(() => false))) {
           throw new Error("Workflow Studio needs Git, which brings the shell it sets projects up with. "
-            + "Install it from 7 · Gate Toolchain, restart Herdr, then Launch again.");
+            + "Click Install Git at the top of this window, then Launch again.");
         }
         // 1. Inspect the target first: an existing repo keeps its base branch, and a folder nested
         //    inside another repo is refused (`../wt-<id>` worktrees would land inside that repo).
@@ -663,7 +873,7 @@ export default class WorkflowStudio extends View {
 
         // 2. On Windows, ensure Git's bin/ (POSIX sh.exe) is on the User PATH for the generated justfile.
         if (isWin) {
-          await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ADD_GIT_SH_TO_USER_PATH_PS]).catch(() => null);
+          await sysExec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ADD_GIT_SH_TO_USER_PATH_PS]).catch(() => null);
         }
 
         // 3. This project's Herdr Core templates + config.toml. A differing template is kept as *.bak.
@@ -731,6 +941,7 @@ export default class WorkflowStudio extends View {
           level: templateWarning || staleWarning || toolWarning ? "warning" : "success",
         });
         this.busy = false;
+        setShared(DRAFT_KEY, null); // set up: nothing left to come back to
         this.close();
       } catch (e) {
         this.busy = false;
@@ -765,14 +976,15 @@ export default class WorkflowStudio extends View {
     const list = this.selectableAgents.length > 0
       ? this.selectableAgents
       : [
-          { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false, installed: true },
-          { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false, installed: true },
-          { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false, installed: false },
+          // Herdr's agent list isn't in yet (or failed): installed or not comes from agentMissing.
+          { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false },
+          { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
+          { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false },
         ];
 
     return h_flex().gap(6).flex_wrap().children(list.map((prog) => {
       const on = selectedKey === prog.key;
-      const missing = prog.installed === false;
+      const missing = this.agentMissing(prog.key);
       return h_flex().id(`${idPrefix}-${prog.key}`).h(34).px(11).gap(7).items_center().rounded(7).cursor_pointer()
         .border_1().border_color(on ? t.accent : t.border).bg(on ? t.selected : t.chrome)
         .hover((st) => st.bg(on ? t.selected : t.hover)).on_mouse_down("left", stop)
@@ -785,13 +997,12 @@ export default class WorkflowStudio extends View {
 
   agentStatusChip(t, key) {
     const prog = this.programMap[key];
-    const isInstalled = prog ? prog.installed !== false : true;
     const auth = this.authState[key];
-    const missing = auth === "not_installed" || (!auth && !isInstalled);
+    const missing = this.agentMissing(key);
     const noShell = auth === "no_shell";
     const dotColor = missing ? t.ansi1 : (auth === "ok" ? t.ansi2 : (auth === "needs_login" || noShell ? t.blocked : t.ansi2));
     const statusText = missing ? "not installed"
-      : (noShell ? "install Git first (Gate Toolchain below)"
+      : (noShell ? "install Git first (top of this window)"
         : (auth === "checking" ? "verifying…" : (auth === "ok" ? "verified" : (auth === "needs_login" ? "sign-in required" : "installed"))));
 
     return h_flex().id(`acct-${key}`).h(32).px(10).gap(7).items_center().rounded(6).border_1().border_color(t.border).bg(t.chrome)
@@ -824,9 +1035,8 @@ export default class WorkflowStudio extends View {
       : (missing.length === 0 ? "Everything the generated justfile runs is on your PATH."
         : "Missing tools make `just check` / `just cov` fail. You can still launch and install them later.");
     const notes = [
-      ...(isWin && missing.includes("git") ? ["Install Git first: the wizard runs its checks with the shell Git for Windows brings."] : []),
       ...manual.map((k) => `${GATE_TOOLS[k].label}: ${GATE_TOOLS[k].hint}`),
-      ...(missing.length ? ["Installed one already? Restart Herdr so it picks up the new PATH, then Re-check."] : []),
+      ...(missing.length ? ["Installed one yourself? Click Re-check: no need to restart Herdr."] : []),
     ];
     return v_flex().gap(6)
       .child(h_flex().justify_between().items_center()
@@ -838,11 +1048,72 @@ export default class WorkflowStudio extends View {
               .cursor_pointer().hover((st) => st.opacity(0.88)).active((st) => st.opacity(0.72))
               .on_mouse_down("left", stop).on_click(() => this.installMissingTools())
               .child(`Install ${installable.length} missing →`) : null,
-            secondaryBtn("recheck-tools", "Re-check", t, (_e, cx) => this.checkTools(cx), true),
+            secondaryBtn("recheck-tools", "Re-check", t, (_e, cx) => this.recheck(cx), true),
           ].filter(Boolean))))
       .child(div().text_size(s.small).text_color(t.muted).child(summary))
       .child(h_flex().gap(6).flex_wrap().children(this.tools.keys.map((k) => this.toolChip(t, k))))
       .children(notes.map((n) => div().text_size(s.small).text_color(t.muted).child(`• ${n}`)));
+  }
+
+  // The top of the body: what still has to happen before Launch, with one button that does it all.
+  // On Windows a missing Git comes first, because every check and Launch run with the shell it brings.
+  renderSetupBanner(t) {
+    const s = S();
+    if (this.tools.checking && !Object.keys(this.tools.status).length) return null;
+    const isWin = this.isWindows();
+    const items = this.setupItems();
+    const label = (k) => (AGENT_INSTALLERS[k] ? AGENT_INSTALLERS[k].label : k);
+    const needsLogin = items.signIn.filter((k) => !items.install.includes(k));
+    const missingAgentsNoInstaller = this.chosenAgents().filter((k) => !AGENT_INSTALLERS[k] && this.agentMissing(k));
+    const stale = this.staleForCore();
+    const rows = [];
+
+    if (items.tools.length + items.install.length + needsLogin.length > 0) {
+      const gitFirst = isWin && items.tools.includes("git");
+      const parts = [
+        ...items.tools.map((k) => GATE_TOOLS[k].label),
+        ...items.install.map(label),
+      ];
+      const detail = gitFirst
+        ? "Workflow Studio checks sign-ins and sets projects up with the shell Git for Windows brings, so Git comes first. "
+          + "One tab installs everything below, then this window comes back on its own."
+        : "One tab does it all, then this window comes back on its own. No Herdr restart needed.";
+      const what = [
+        parts.length ? `Install: ${parts.join(", ")}` : null,
+        needsLogin.length ? `Sign in: ${needsLogin.map(label).join(", ")}` : null,
+      ].filter(Boolean).join(" · ");
+      const button = gitFirst ? "Install Git & the rest →" : (parts.length ? "Install everything →" : "Sign in →");
+      rows.push(v_flex().gap(5).p(10).rounded(7).border_1().border_color(gitFirst ? t.ansi1 : t.accent).bg(t.background)
+        .child(h_flex().gap(10).items_center().justify_between()
+          .child(div().flex_1().min_w(0).font_semibold().child(gitFirst ? "Install Git first" : "Before you launch"))
+          .child(h_flex().id("setup-all").h(26).px(10).gap(5).flex_none().items_center().rounded(6)
+            .bg(t.solid).border_1().border_color(t.solid).text_size(s.small).font_semibold().text_color(t.solid_foreground)
+            .cursor_pointer().hover((st) => st.opacity(0.88)).active((st) => st.opacity(0.72))
+            .on_mouse_down("left", stop).on_click(() => this.runSetup(items, "workflow-setup"))
+            .child(button)))
+        .child(div().text_size(s.small).child(what))
+        .child(div().text_size(s.small).text_color(t.muted).child(detail)));
+    }
+
+    if (missingAgentsNoInstaller.length) {
+      rows.push(div().text_size(s.small).text_color(t.muted).child(
+        `${missingAgentsNoInstaller.join(", ")}: install it yourself, then click Re-check in Gate Toolchain.`));
+    }
+
+    if (stale.length) {
+      const cr = this.coreRestart;
+      const btnLabel = cr.state === "running" ? "Restarting…"
+        : (cr.state === "confirm" ? `Restart anyway: ends ${cr.live} running terminal${cr.live === 1 ? "" : "s"} →` : "Refresh Herdr's PATH →");
+      rows.push(v_flex().gap(5).p(10).rounded(7).border_1().border_color(t.blocked).bg(t.background)
+        .child(h_flex().gap(10).items_center().justify_between()
+          .child(div().flex_1().min_w(0).font_semibold().child("Herdr's terminals can't see new installs yet"))
+          .child(secondaryBtn("restart-core", btnLabel, t, (_e, cx) => this.restartCore(cx), true)))
+        .child(div().text_size(s.small).text_color(t.muted).child(
+          `${stale.join(", ")} ${stale.length === 1 ? "is" : "are"} installed, but herdr-core kept the PATH it had when it started, `
+          + "so the lead and workers wouldn't find them. Refreshing restarts herdr-core (not the Herdr window).")));
+    }
+
+    return rows.length ? v_flex().gap(8).children(rows) : null;
   }
 
   cycleTierAgent(tierKey, cx) {
@@ -885,6 +1156,7 @@ export default class WorkflowStudio extends View {
       // Body
       .child(div().id("wf-body").flex_1().min_h(0).overflow_y_scrollbar()
         .child(v_flex().p(18).gap(15)
+          .children([this.renderSetupBanner(t)].filter(Boolean))
           // 1. Project Folder
           .child(v_flex().gap(6)
             .child(h_flex().justify_between().items_center()
