@@ -1,6 +1,6 @@
 {
   "name": "herdr-workflow-studio",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Native Herdr GUI wizard & LLM-agnostic multi-agent workflow installer (Claude, Gemini/Antigravity, Codex, OpenCode, Copilot)",
   "author": "Adam Lee (https://github.com/dunhlee)",
   "repository": {
