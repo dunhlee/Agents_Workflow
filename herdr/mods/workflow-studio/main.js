@@ -1025,13 +1025,21 @@ export default class WorkflowStudio extends View {
         const existing = spaces().find((sp) => !sp.machine && sp.folder
           && same(sp.folder.replace(/\\/g, "/").replace(/\/+$/, ""), normTarget));
         const leadProg = this.programMap[roles.lead];
-        const leadArgv = leadArgvForAgent(roles.lead, leadProg ? leadProg.run : null);
+        // Herdr appends `task` to argv as a bare argument. Antigravity rejects that ("unexpected
+        // argument") and takes a starting prompt only through -i, so it gets the prompt in argv.
+        let leadArgv = leadArgvForAgent(roles.lead, leadProg ? leadProg.run : null);
+        let leadTask = BOOT_PROMPT;
+        if (leadArgv[0] === "agy") {
+          leadArgv = [...leadArgv, "-i", BOOT_PROMPT];
+          leadTask = undefined;
+        }
+        const leadTab = { argv: leadArgv, ...(leadTask ? { task: leadTask } : {}) };
 
         if (existing) {
           run("space.select", { id: existing.id });
-          run("tab.new", { space: existing.id, name: "lead", folder: target, argv: leadArgv, task: BOOT_PROMPT });
+          run("tab.new", { space: existing.id, name: "lead", folder: target, ...leadTab });
         } else {
-          run("space.new", { name: spaceName, machine: "", folder: target, tab: "lead", argv: leadArgv, task: BOOT_PROMPT });
+          run("space.new", { name: spaceName, machine: "", folder: target, tab: "lead", ...leadTab });
         }
 
         const leadName = displayNameForAgent(roles.lead, this.programMap);
