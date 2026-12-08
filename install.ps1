@@ -122,8 +122,13 @@ $openArg = if ($PSVersionTable.PSVersion -ge [version]'7.3' -and $PSNativeComman
 } else {
     '{\"name\":\"workflow-studio\"}'
 }
-$opened = $false
+# mod.open toggles, so leave an already-open overlay in place (Herdr hot-reloads the updated files).
+$alreadyOpen = $false
 if ($ready) {
+    try { $alreadyOpen = [bool]((($st | ConvertFrom-Json).overlays | ConvertTo-Json -Depth 8 -Compress) -match 'workflow-studio') } catch { }
+}
+$opened = $alreadyOpen
+if ($ready -and -not $alreadyOpen) {
     $openOut = (& herdr-app do mod.open $openArg 2>&1 | Out-String)
     $opened = $LASTEXITCODE -eq 0 -and $openOut -notmatch '"error"\s*:'
 }

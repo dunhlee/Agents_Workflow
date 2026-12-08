@@ -7,7 +7,7 @@ import {
   openOverlay, closeOverlay, notify, theme, settings, window as appWindow, props as blockProps,
 } from "herdr";
 import {
-  STACKS, RIGORS, workerTierHint, commandForAgent, leadArgvForAgent,
+  STACKS, RIGORS, workerTierHint, displayNameForAgent, commandForAgent, leadArgvForAgent,
   buildHerdrTemplates, buildProjectFiles, GENERATED_MARKER, templatePrefix, templateNames,
   GATE_TOOLS, JUST_MIN_VERSION, gateTools, AGENT_INSTALLERS, setupScript,
   ADD_GIT_SH_TO_USER_PATH_PS, UNIX_EXTRA_PATH,
@@ -154,6 +154,7 @@ const ARGV_PROLOGUE = 'n=$#; while [ "$n" -gt 0 ]; do a=$1; shift; set -- "$@" "
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 // Base64 (as `hc exec --json` prints a program's output) to text, read as UTF-8.
+// Invalid byte sequences advance one byte (`\ufffd`) so non-UTF-8 output never swallows neighboring delimiters.
 function b64ToText(s) {
   const bytes = [];
   let buf = 0;
@@ -168,11 +169,23 @@ function b64ToText(s) {
   let out = "";
   for (let i = 0; i < bytes.length;) {
     const b = bytes[i];
-    const n = b < 0x80 ? 1 : (b >= 0xf0 ? 4 : (b >= 0xe0 ? 3 : (b >= 0xc0 ? 2 : 1)));
-    let cp = n === 1 ? (b < 0x80 ? b : 0xfffd) : (b & (0xff >> (n + 1)));
-    for (let j = 1; j < n; j++) cp = (cp << 6) | ((bytes[i + j] || 0) & 63);
-    out += String.fromCodePoint(cp > 0x10ffff ? 0xfffd : cp);
-    i += n;
+    if (b < 0x80) { out += String.fromCharCode(b); i += 1; continue; }
+    const n = b >= 0xf0 ? 4 : (b >= 0xe0 ? 3 : (b >= 0xc0 ? 2 : 0));
+    let ok = n >= 2 && i + n <= bytes.length;
+    let cp = b & (0xff >> (n + 1));
+    for (let j = 1; ok && j < n; j++) {
+      const c = bytes[i + j];
+      if ((c & 0xc0) !== 0x80) ok = false;
+      else cp = (cp << 6) | (c & 63);
+    }
+    const minCp = n === 2 ? 0x80 : (n === 3 ? 0x800 : 0x10000);
+    if (!ok || cp < minCp || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      out += "\ufffd";
+      i += 1;
+    } else {
+      out += String.fromCodePoint(cp);
+      i += n;
+    }
   }
   return out;
 }
@@ -181,7 +194,7 @@ function b64ToText(s) {
 // keeps the environment it started with, but on Windows the core gives every program it starts
 // the current user and system environment, so a tool installed a minute ago is found without
 // restarting anything. Falls back to Herdr's own exec when hc can't be used. Rejects, like exec,
-// when the program can't be started.
+// when the program can't be started (`hc` writes `{ error: { kind: "spawn_failed" } }` to stderr).
 async function sysExec(bin, args = [], options = {}) {
   const cwd = (options && options.cwd) || home();
   const timeoutMs = (options && options.timeout) || 30000;
@@ -189,7 +202,8 @@ async function sysExec(bin, args = [], options = {}) {
   let j = null;
   try {
     const r = await hc(["exec", "--json", "--cwd", cwd, "--timeout", String(secs), "--", bin, ...args.map(String)]);
-    j = JSON.parse(r.stdout);
+    const raw = (r.stdout && r.stdout.trim()) || (r.stderr && r.stderr.trim()) || "";
+    j = raw ? JSON.parse(raw) : null;
   } catch {
     j = null;
   }
@@ -205,18 +219,32 @@ async function sysExec(bin, args = [], options = {}) {
   };
 }
 
-// macOS/Linux: the PATH a login shell has now, plus the folders installers use. herdr-core reads
-// the login PATH once, when it starts, so after an install it can lag behind; this is what the
-// checks use instead. "" on Windows, where the core's own PATH is always current.
+// True when "this computer" in Herdr runs native Windows shells and paths (false when Herdr is set to WSL).
+function isHostWindows() {
+  return !settings().wsl && /^[A-Za-z]:[\\/]/.test(home());
+}
+
+// POSIX sh snippet that prints the user's current login-shell PATH plus UNIX_EXTRA_PATH.
+// Handles fish ($PATH is a list there) and non-POSIX login shells (e.g. nu -> falls back to /bin/sh -l),
+// and discards profile greetings unless the __WF_PATH__ marker was actually printed.
+const LOGIN_PATH_SH = 'sh_bin=${SHELL:-/bin/sh}; case "${sh_bin##*/}" in '
+  + 'fish) p=$("$sh_bin" -l -c \'printf "\\n__WF_PATH__%s" (string join : $PATH)\' </dev/null 2>/dev/null);; '
+  + 'sh|bash|zsh|dash|ksh) p=$("$sh_bin" -l -c \'printf "\\n__WF_PATH__%s" "$PATH"\' </dev/null 2>/dev/null);; '
+  + '*) p=$(/bin/sh -l -c \'printf "\\n__WF_PATH__%s" "$PATH"\' </dev/null 2>/dev/null);; esac; '
+  + 'case "$p" in *__WF_PATH__*) p=${p##*__WF_PATH__};; *) p="";; esac; '
+  + 'for d in ' + UNIX_EXTRA_PATH.map((d) => `"${d}"`).join(" ")
+  + '; do [ -d "$d" ] && p="$d${p:+:$p}"; done; printf "%s" "$p"';
+
+// macOS/Linux (and WSL): the PATH a login shell has now, plus the folders installers use. herdr-core
+// reads the login PATH once, when it starts, so after an install it can lag behind; this is what the
+// checks use instead. "" on native Windows, where the core's own PATH is always current.
 let freshPathPromise = null;
+let cachedSh = null;
 function freshPath(isWin) {
   if (isWin) return Promise.resolve("");
   if (!freshPathPromise) {
     freshPathPromise = (async () => {
-      const script = 'p=$("${SHELL:-/bin/sh}" -l -c \'printf "\\n__WF_PATH__%s" "$PATH"\' </dev/null 2>/dev/null); '
-        + 'p=${p##*__WF_PATH__}; for d in ' + UNIX_EXTRA_PATH.map((d) => `"${d}"`).join(" ")
-        + '; do [ -d "$d" ] && p="$d${p:+:$p}"; done; printf "%s" "$p"';
-      const r = await exec("sh", ["-c", script], { cwd: home(), timeout: 10000 }).catch(() => null);
+      const r = await exec("sh", ["-c", LOGIN_PATH_SH], { cwd: home(), timeout: 10000 }).catch(() => null);
       return r && r.code === 0 ? String(r.stdout).trim() : "";
     })();
   }
@@ -224,16 +252,22 @@ function freshPath(isWin) {
 }
 function forgetFreshPath() {
   freshPathPromise = null;
+  cachedSh = null;
 }
 
-// Runs a POSIX sh script with its arguments ("$1"...): native sh on macOS/Linux, Git for Windows'
+// Runs a POSIX sh script with its arguments ("$1"...): native sh on macOS/Linux/WSL, Git for Windows'
 // bin/sh.exe on Windows (found through git when sh itself isn't on PATH).
-let cachedSh = null;
 async function runSh(script, args = [], options = undefined) {
-  const isWin = /^[A-Za-z]:[\\/]/.test(home());
+  const isWin = isHostWindows();
   const argv = ["-c", ARGV_PROLOGUE + script, "wf", ...[await freshPath(isWin), ...args].map((a) => " " + String(a))];
   const tryExec = (bin) => sysExec(bin, argv, options);
-  if (cachedSh) return tryExec(cachedSh);
+  if (cachedSh) {
+    try {
+      return await tryExec(cachedSh);
+    } catch {
+      cachedSh = null;
+    }
+  }
   try {
     const r = await tryExec("sh");
     cachedSh = "sh";
@@ -243,10 +277,22 @@ async function runSh(script, args = [], options = undefined) {
     const out = (git && git.code === 0) ? git.stdout.trim().replace(/\\/g, "/") : "";
     const m = /^([A-Za-z]:\/.*)\/[^/]+\/libexec\/git-core\/?$/.exec(out);
     if (!m) throw err;
-    cachedSh = `${m[1]}/bin/sh.exe`;
-    return tryExec(cachedSh);
+    for (const candidate of [`${m[1]}/bin/sh.exe`, `${m[1]}/usr/bin/sh.exe`]) {
+      try {
+        const r = await tryExec(candidate);
+        cachedSh = candidate;
+        return r;
+      } catch { /* try next candidate */ }
+    }
+    throw err;
   }
 }
+
+const FALLBACK_AGENTS = [
+  { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false },
+  { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
+  { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false },
+];
 
 // What the wizard remembers while a setup tab runs, so it reopens as the person left it.
 const DRAFT_KEY = "workflow-studio.draft";
@@ -300,7 +346,10 @@ export default class WorkflowStudio extends View {
 
     this.installedAgents = [];
     this.selectableAgents = [];
+    this.knownList = [];
     this.programMap = {};
+    this.agentsPromise = null;
+    this.pickedAgents = false;
     this.leadAgent = "claude";
     this.workerAgent = "claude";
     this.splitTiers = false;
@@ -314,17 +363,17 @@ export default class WorkflowStudio extends View {
     this.stackOrigin = null;
     this.stackGen = 0;
     this.overwrite = false;
-    this.authState = {}; // { [key]: "checking" | "ok" | "needs_login" }
+    this.authState = {}; // { [key]: "checking" | "ok" | "needs_login" | "not_installed" | "no_shell" }
     this.busy = false;
     this.busyText = "";
     this.error = null;
     this.update = { state: "idle", tag: null }; // idle | checking | current | available | error
     // Gate toolchain: keys being shown, and per key "ok" | "missing" | "old" | "unknown".
     this.tools = { keys: gateTools(this.stack, this.rigor), status: {}, checking: false, gen: 0 };
-    // Per binary (gate tools and installable agents): { found, core }. `core` is whether Herdr's
-    // terminals find it too; only macOS/Linux can differ, until herdr-core restarts.
+    // Per binary (gate tools and known agents): { found, core }. `core` is whether Herdr's
+    // terminals find it too; only macOS/Linux/WSL can differ, until herdr-core refreshes its PATH.
     this.bins = {};
-    this.coreRestart = { state: "idle", live: 0 }; // idle | confirm | running
+    this.coreRestart = { state: "idle" }; // idle | running
 
     if (checking()) return;
 
@@ -333,7 +382,7 @@ export default class WorkflowStudio extends View {
     this.restored = !!draft;
 
     this.handle.focus();
-    this.detectAgents(cx);
+    this.agentsPromise = this.detectAgents(cx);
     if (this.stackOrigin && this.stackOrigin.manual) this.checkTools(cx);
     else this.detectStack(cx); // also runs checkTools once the stack is known
     if (draft && draft.autoVerify) {
@@ -427,16 +476,70 @@ export default class WorkflowStudio extends View {
     return `Detected ${label(o.stack)} from ${o.found.filter((f) => STACK_MARKERS[o.stack].includes(f)).join(", ")}.`;
   }
 
-  // Looks up the tools the generated justfile needs for the chosen stack and rigor, and the agent
-  // CLIs the wizard can install, in one sh call. It reads the PATH as it is now (see runSh), so a
-  // tool installed a minute ago is found without restarting Herdr.
+  rigorNote() {
+    return (RIGORS.find(([k]) => k === this.rigor) || [])[2] || "";
+  }
+
+  agentBin(k) {
+    if (AGENT_INSTALLERS[k]) return AGENT_INSTALLERS[k].bin;
+    const prog = this.programMap[k];
+    return (prog && Array.isArray(prog.run) && prog.run[0]) ? prog.run[0] : null;
+  }
+
+  // Rebuilds installedAgents and selectableAgents from Herdr's knownAgents() list overlaid with
+  // our live PATH probe (`this.bins`), so a CLI installed moments ago shows up immediately.
+  syncAgentsFromBins(allowAutoPick = false) {
+    const featured = ["claude", "antigravity", "codex"];
+    const baseList = this.knownList.length > 0 ? this.knownList : [];
+    const installed = baseList.filter((a) => !this.agentMissing(a.key));
+    for (const fk of featured) {
+      if (!installed.some((x) => x.key === fk)) {
+        const b = this.bins[AGENT_INSTALLERS[fk].bin];
+        if (b && b.found) {
+          const entry = this.programMap[fk] || {
+            key: fk, name: AGENT_INSTALLERS[fk].label, icon: `icons/${fk}.svg`, tint: false,
+            installed: true, run: fk === "codex" ? ["codex", "--no-daemon"] : [AGENT_INSTALLERS[fk].bin],
+          };
+          installed.push(entry);
+        }
+      }
+    }
+    const shown = [...installed];
+    for (const fk of featured) {
+      if (!shown.some((x) => x.key === fk)) {
+        const known = this.programMap[fk];
+        if (known) shown.push(known);
+        else shown.push({ key: fk, name: AGENT_INSTALLERS[fk] ? AGENT_INSTALLERS[fk].label : fk, icon: `icons/${fk}.svg`, tint: false, installed: false, run: fk === "codex" ? ["codex", "--no-daemon"] : [fk] });
+      }
+    }
+    this.selectableAgents = shown;
+    this.installedAgents = installed;
+
+    const keys = installed.map((a) => a.key);
+    if (allowAutoPick && keys.length > 0 && !this.restored && !this.pickedAgents) {
+      const prefLead = keys.includes("antigravity") ? "antigravity"
+        : (keys.includes("gemini") ? "gemini" : keys[0]);
+      const prefWorker = keys.includes("claude") ? "claude" : keys[0];
+      this.leadAgent = prefLead;
+      this.workerAgent = prefWorker;
+      this.tierAgents = { t1: prefWorker, t2: prefWorker, t3: prefWorker };
+    }
+  }
+
+  // Looks up the tools the generated justfile needs for the chosen stack and rigor, and every known
+  // agent CLI, in one sh call. It reads the PATH as it is now (see runSh), so a tool or agent
+  // installed a minute ago is found without restarting Herdr.
   checkTools(cx) {
     const keys = gateTools(this.stack, this.rigor);
-    const agentBins = [...new Set(Object.values(AGENT_INSTALLERS).map((a) => a.bin))];
     const gen = this.tools.gen + 1;
     this.tools = { keys, status: {}, checking: true, gen };
     cx.notify();
     cx.spawn(async (cx) => {
+      if (this.agentsPromise) await this.agentsPromise;
+      const agentBins = [
+        ...Object.values(AGENT_INSTALLERS).map((a) => a.bin),
+        ...Object.values(this.programMap).map((a) => (a && Array.isArray(a.run) ? a.run[0] : null)).filter(Boolean),
+      ];
       const status = {};
       const bins = {};
       const probeBins = [...new Set([...keys.map((k) => GATE_TOOLS[k].bin), ...agentBins])];
@@ -462,25 +565,31 @@ export default class WorkflowStudio extends View {
       if (gen !== this.tools.gen) return; // stack or rigor changed meanwhile; a newer check is running
       this.tools = { keys, status, checking: false, gen };
       this.bins = bins;
+      this.syncAgentsFromBins(true);
       cx.notify();
     });
   }
 
-  // "Re-check": reads the PATH again before looking.
+  // "Re-check": reads the PATH and Herdr's agent list again before looking.
   recheck(cx) {
+    for (const [k, v] of Object.entries(this.authState)) {
+      if (v === "not_installed" || v === "no_shell") delete this.authState[k];
+    }
     forgetFreshPath();
+    this.agentsPromise = this.detectAgents(cx);
     this.checkTools(cx);
   }
 
-  // Windows without Git has no sh to run TOOL_PROBE_SH, so look the tools up with where.exe instead
-  // and answer in the same format. This is how a missing Git shows up as missing, with its install.
+  // Windows without Git has no sh to run TOOL_PROBE_SH, so look the tools up with where.exe in
+  // parallel and answer in the same format. This is how a missing Git shows up as missing, with its install.
   async probeToolsWithoutSh(bins) {
-    const lines = [];
-    for (const bin of bins) {
+    const entries = await Promise.all(bins.map(async (bin) => {
       const r = await sysExec("where.exe", [bin]).catch(() => null);
-      lines.push(`${bin}\t${r && r.code === 0 ? 1 : 0}`);
-    }
-    const jv = await sysExec("just", ["--version"]).catch(() => null);
+      return [bin, Boolean(r && r.code === 0)];
+    }));
+    const lines = entries.map(([bin, ok]) => `${bin}\t${ok ? 1 : 0}`);
+    const hasJust = entries.some(([bin, ok]) => bin === "just" && ok);
+    const jv = hasJust ? await sysExec("just", ["--version"]).catch(() => null) : null;
     lines.push(`just-version\t${jv && jv.code === 0 ? String(jv.stdout).split(/\r?\n/)[0] : ""}`);
     return { code: 0, stdout: lines.join("\n") + "\n", stderr: "" };
   }
@@ -501,26 +610,38 @@ export default class WorkflowStudio extends View {
     return [...new Set([roles.lead, roles.t1, roles.t2, roles.t3])];
   }
 
-  // True when the agent's CLI is known to be missing: from Verify Sign-In, else from the PATH
+  // True when the agent's CLI is known to be missing: from Verify Sign-In, else from the live PATH
   // check, else from Herdr's own (cached) agent list.
   agentMissing(k) {
     const auth = this.authState[k];
     if (auth === "not_installed") return true;
     if (auth === "ok" || auth === "needs_login") return false;
-    const inst = AGENT_INSTALLERS[k];
-    if (inst && this.bins[inst.bin]) return !this.bins[inst.bin].found;
+    const bin = this.agentBin(k);
+    if (bin && this.bins[bin]) return !this.bins[bin].found;
     const prog = this.programMap[k];
     return prog ? prog.installed === false : false;
   }
 
   // What one "Install everything" tab would do now: the missing gate tools that have a one-line
-  // install, the chosen agents that are missing, and sign-ins for those and any that need one.
+  // install, the chosen agents that are missing, and sign-ins for those and any chosen agent that needs one.
   setupItems() {
     const tools = this.tools.checking ? [] : this.installableTools();
-    const agents = this.chosenAgents().filter((k) => AGENT_INSTALLERS[k]);
-    const install = agents.filter((k) => this.agentMissing(k));
-    const signIn = [...install, ...agents.filter((k) => this.authState[k] === "needs_login")];
+    const chosen = this.chosenAgents();
+    const install = chosen.filter((k) => AGENT_INSTALLERS[k] && this.agentMissing(k));
+    const signIn = [...install, ...chosen.filter((k) => !install.includes(k) && this.authState[k] === "needs_login")];
     return { tools, install, signIn };
+  }
+
+  // Opens a tab on *this* computer (never on a selected remote SSH space) starting in `folder`
+  // (default: home, so interactive sign-ins don't hit project rules or folder-trust prompts).
+  openLocalTab(name, argv, folder = home()) {
+    const local = spaces().find((s) => s.active && !s.machine) || spaces().find((s) => !s.machine);
+    if (local) {
+      if (!local.active) run("space.select", { id: local.id });
+      run("tab.new", { space: local.id, name, folder, argv });
+    } else {
+      run("space.new", { machine: "", folder, tab: name, argv });
+    }
   }
 
   // Runs installs and sign-ins in a tab of their own, where the output (and any winget, brew or
@@ -529,13 +650,13 @@ export default class WorkflowStudio extends View {
   // Runs in an explicit shell: the tab's default shell may be Windows PowerShell 5.1, which rejects `&&`.
   runSetup(items, tabName) {
     const isWin = this.isWindows();
-    const script = setupScript(items, isWin);
+    const script = setupScript(items, isWin, this.programMap);
     if (!script) return;
     const argv = isWin
       ? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", psEncodedCommand(script)]
       : ["sh", "-c", script];
     this.saveDraft(true);
-    run("tab.new", { name: tabName, argv });
+    this.openLocalTab(tabName, argv);
     this.close();
   }
 
@@ -543,7 +664,7 @@ export default class WorkflowStudio extends View {
     this.runSetup({ tools: this.installableTools() }, "install-gate-tools");
   }
 
-  // Agents installed after herdr-core started that its terminals don't find yet (macOS/Linux only).
+  // Tools and agents installed after herdr-core started that its terminals don't find yet (macOS/Linux/WSL).
   staleForCore() {
     if (this.isWindows()) return [];
     const names = [];
@@ -552,78 +673,53 @@ export default class WorkflowStudio extends View {
       if (b && b.found && !b.core) names.push(GATE_TOOLS[k].label);
     }
     for (const k of this.chosenAgents()) {
-      const inst = AGENT_INSTALLERS[k];
-      const b = inst && this.bins[inst.bin];
-      if (b && b.found && !b.core) names.push(inst.label);
+      const bin = this.agentBin(k);
+      const b = bin && this.bins[bin];
+      if (b && b.found && !b.core) names.push(displayNameForAgent(k, this.programMap));
     }
     return [...new Set(names)];
   }
 
-  // Restarts herdr-core so it reads the login PATH again. `hc server restart` would keep the old
-  // environment, so this stops and starts it. Running terminals end, so when there are any the first
-  // click only asks.
+  // Refreshes herdr-core's environment with `hc server restart --fresh` from a shell outside Herdr's
+  // terminals, so new terminals pick up the login PATH while running terminals stay alive.
   restartCore(cx) {
     if (this.coreRestart.state === "running") return;
+    this.coreRestart = { state: "running" };
+    cx.notify();
     cx.spawn(async (cx) => {
-      if (this.coreRestart.state !== "confirm") {
-        const st = await hc(["server", "status", "--json"]).then((r) => JSON.parse(r.stdout)).catch(() => null);
-        const live = st && typeof st.live === "number" ? st.live : 0;
-        if (live > 0) {
-          this.coreRestart = { state: "confirm", live };
-          cx.notify();
-          return;
-        }
-      }
-      this.coreRestart = { state: "running", live: 0 };
-      cx.notify();
       try {
-        await hc(["server", "stop"]);
-        const r = await hc(["server", "start"]);
+        const script = 'p=$(' + LOGIN_PATH_SH + '); '
+          + 'if [ -n "$p" ]; then PATH="$p:$PATH"; export PATH; fi; '
+          + 'unset HC_TERMINAL_ID; hc server restart --fresh';
+        const r = await exec("sh", ["-c", script], { cwd: home(), timeout: 30000 });
         if (r.code !== 0) throw new Error((r.stderr || r.stdout || `hc exited ${r.code}`).trim());
       } catch (e) {
-        notify({ title: "Couldn't restart herdr-core", body: String((e && e.message) ? e.message : e).slice(0, 300), level: "warning" });
+        notify({ title: "Couldn't refresh herdr-core's PATH", body: String((e && e.message) ? e.message : e).slice(0, 300), level: "warning" });
       }
-      this.coreRestart = { state: "idle", live: 0 };
+      this.coreRestart = { state: "idle" };
       this.recheck(cx);
     });
   }
 
+  // Resolves (never rejects) once Herdr's agent list is in. cx.spawn returns a Task, not a
+  // Promise, so checkTools waits on this promise instead.
   detectAgents(cx) {
-    cx.spawn(async (cx) => {
-      try {
-        const list = (await knownAgents()) || [];
-        const map = {};
-        for (const a of list) map[a.key] = a;
-        this.programMap = map;
-
-        // Show all installed agents PLUS primary supported engines (claude, antigravity/gemini, codex)
-        // so users can also see and configure Codex even before installing its binary.
-        const featured = ["claude", "antigravity", "codex"];
-        const installed = list.filter((a) => a.installed);
-        const shown = [...installed];
-        for (const fk of featured) {
-          if (!shown.some((x) => x.key === fk)) {
-            const known = map[fk];
-            if (known) shown.push(known);
-            else shown.push({ key: fk, name: AGENT_INSTALLERS[fk] ? AGENT_INSTALLERS[fk].label : fk, icon: `icons/${fk}.svg`, tint: false, installed: false, run: fk === "codex" ? ["codex", "--no-daemon"] : [fk] });
-          }
+    return new Promise((resolve) => {
+      cx.spawn(async (cx) => {
+        try {
+          const list = (await knownAgents()) || [];
+          const map = {};
+          for (const a of list) map[a.key] = a;
+          this.knownList = list;
+          this.programMap = map;
+          this.syncAgentsFromBins(true);
+          cx.notify();
+        } catch {
+          // Keep safe defaults
+        } finally {
+          resolve();
         }
-        this.selectableAgents = shown;
-        this.installedAgents = installed;
-
-        const keys = installed.map((a) => a.key);
-        if (keys.length > 0 && !this.restored) {
-          const prefLead = keys.includes("antigravity") ? "antigravity"
-            : (keys.includes("gemini") ? "gemini" : keys[0]);
-          const prefWorker = keys.includes("claude") ? "claude" : keys[0];
-          this.leadAgent = prefLead;
-          this.workerAgent = prefWorker;
-          this.tierAgents = { t1: prefWorker, t2: prefWorker, t3: prefWorker };
-        }
-        cx.notify();
-      } catch {
-        // Keep safe defaults
-      }
+      });
     });
   }
 
@@ -644,15 +740,22 @@ export default class WorkflowStudio extends View {
     };
   }
 
-  platform() {
+  // Platform of the GUI window (for shortcut labels like Cmd vs Ctrl).
+  windowPlatform() {
     const plat = appWindow() ? appWindow().platform : null;
     if (plat) return plat;
     if (/^[A-Za-z]:[\\/]/.test(home())) return "windows";
     return /^\/Users\//.test(home()) ? "macos" : "linux";
   }
 
+  // Platform of "this computer" where shells, files and herdr-core run (Linux when Herdr uses WSL).
+  platform() {
+    if (settings().wsl) return "linux";
+    return this.windowPlatform();
+  }
+
   isWindows() {
-    return this.platform() === "windows";
+    return isHostWindows();
   }
 
   // Windows and macOS (APFS/HFS+ defaults) compare paths without regard to case.
@@ -707,11 +810,22 @@ export default class WorkflowStudio extends View {
           } else if (k === "codex") {
             const r = await runSh("codex login status >/dev/null 2>&1");
             this.authState[k] = r.code === 0 ? "ok" : "needs_login";
-          } else if (k === "antigravity" || k === "agy" || k === "gemini") {
+          } else if (k === "antigravity" || k === "agy") {
+            // `agy usage --json` checks signed-in quota against the backend in ~2s using zero tokens.
+            // Fall back to a one-line print prompt only on older builds without `usage` (exit 2).
+            const u = await runSh("agy usage --json >/dev/null", [], { cwd: home(), timeout: 20000 });
+            if (u.code === 0) {
+              this.authState[k] = "ok";
+            } else if (u.code === 2 && /unexpected argument/i.test(u.stderr)) {
+              const r = await runSh('agy -p "Reply OK" >/dev/null 2>&1', [], { cwd: home(), timeout: 90000 });
+              this.authState[k] = r.code === 0 ? "ok" : "needs_login";
+            } else {
+              this.authState[k] = "needs_login";
+            }
+          } else if (k === "gemini") {
             // A one-shot live prompt (costs a few tokens). Run from home so no project's
             // GEMINI.md or folder-trust prompt is involved; allow a slow first start.
-            const bin = k === "gemini" ? "gemini" : "agy";
-            const r = await runSh('"$1" -p "Reply OK" >/dev/null 2>&1', [bin], { cwd: home(), timeout: 90000 });
+            const r = await runSh('gemini -p "Reply OK" >/dev/null 2>&1', [], { cwd: home(), timeout: 90000 });
             this.authState[k] = r.code === 0 ? "ok" : "needs_login";
           } else {
             const prog = this.programMap[k];
@@ -728,18 +842,7 @@ export default class WorkflowStudio extends View {
   }
 
   openSignInTab(agentKey) {
-    if (AGENT_INSTALLERS[agentKey]) {
-      this.runSetup({ signIn: [agentKey] }, `login-${agentKey}`);
-      return;
-    }
-    this.saveDraft(true);
-    const prog = this.programMap[agentKey];
-    let argv;
-    if (agentKey === "claude") argv = ["claude", "auth", "login"];
-    else if (agentKey === "codex") argv = ["codex", "login"];
-    else argv = leadArgvForAgent(agentKey, prog ? prog.run : null);
-    run("tab.new", { name: `login-${agentKey}`, argv });
-    this.close();
+    this.runSetup({ signIn: [agentKey] }, `login-${agentKey}`);
   }
 
   // Installs the agent CLI with its vendor's own installer, then signs in.
@@ -770,11 +873,12 @@ export default class WorkflowStudio extends View {
   }
 
   // Runs the release's installer in its own tab, where its output stays readable; it replaces this
-  // mod's files (Herdr reloads them) and reopens the wizard.
+  // mod's files (Herdr reloads them) and reopens the wizard with the person's draft restored.
   installUpdate() {
     const tag = this.update.tag;
     if (this.update.state !== "available" || !tag) return;
-    run("tab.new", { name: `update-workflow-studio-${tag}`, argv: updateArgv(tag, this.isWindows()) });
+    this.saveDraft(false);
+    this.openLocalTab(`update-workflow-studio-${tag}`, updateArgv(tag, this.isWindows()));
     this.close();
   }
 
@@ -927,17 +1031,17 @@ export default class WorkflowStudio extends View {
           run("space.select", { id: existing.id });
           run("tab.new", { space: existing.id, name: "lead", folder: target, argv: leadArgv, task: BOOT_PROMPT });
         } else {
-          run("space.new", { name: spaceName, folder: target, tab: "lead", argv: leadArgv, task: BOOT_PROMPT });
+          run("space.new", { name: spaceName, machine: "", folder: target, tab: "lead", argv: leadArgv, task: BOOT_PROMPT });
         }
 
-        const leadName = (leadProg && leadProg.name) ? leadProg.name : roles.lead;
-        const workerProg = this.programMap[roles.t2];
-        const workerName = (workerProg && workerProg.name) ? workerProg.name : roles.t2;
+        const leadName = displayNameForAgent(roles.lead, this.programMap);
+        const workerNames = [...new Set([roles.t1, roles.t2, roles.t3])]
+          .map((k) => displayNameForAgent(k, this.programMap)).join(", ");
         const missing = this.missingTools().map((k) => GATE_TOOLS[k].label);
         const toolWarning = missing.length ? ` · Gates need: ${missing.join(", ")}` : "";
         notify({
           title: `Space '${spaceName}' launched`,
-          body: `Lead: ${leadName} · Workers: ${workerName} · ${this.stack.toUpperCase()} (${this.rigor}) · Templates: ${tplNames.lead.replace(/-lead$/, "")}-*${templateWarning}${staleWarning}${toolWarning}`,
+          body: `Lead: ${leadName} · Workers: ${workerNames} · ${this.stack.toUpperCase()} (${this.rigor}) · Templates: ${tplNames.lead.replace(/-lead$/, "")}-*${templateWarning}${staleWarning}${toolWarning}`,
           level: templateWarning || staleWarning || toolWarning ? "warning" : "success",
         });
         this.busy = false;
@@ -973,14 +1077,7 @@ export default class WorkflowStudio extends View {
   // Renders clickable cards for installed agents + featured engines (Claude, Antigravity, Codex)
   renderAgentPicker(t, idPrefix, selectedKey, onPick) {
     const s = S();
-    const list = this.selectableAgents.length > 0
-      ? this.selectableAgents
-      : [
-          // Herdr's agent list isn't in yet (or failed): installed or not comes from agentMissing.
-          { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false },
-          { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
-          { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false },
-        ];
+    const list = this.selectableAgents.length > 0 ? this.selectableAgents : FALLBACK_AGENTS;
 
     return h_flex().gap(6).flex_wrap().children(list.map((prog) => {
       const on = selectedKey === prog.key;
@@ -996,7 +1093,7 @@ export default class WorkflowStudio extends View {
   }
 
   agentStatusChip(t, key) {
-    const prog = this.programMap[key];
+    const prog = this.programMap[key] || FALLBACK_AGENTS.find((a) => a.key === key);
     const auth = this.authState[key];
     const missing = this.agentMissing(key);
     const noShell = auth === "no_shell";
@@ -1008,7 +1105,7 @@ export default class WorkflowStudio extends View {
     return h_flex().id(`acct-${key}`).h(32).px(10).gap(7).items_center().rounded(6).border_1().border_color(t.border).bg(t.chrome)
       .child(div().w(7).h(7).rounded_full().bg(dotColor))
       .child(this.renderAgentIcon(t, prog, 14))
-      .child(div().font_semibold().text_size(S().small).child((prog && prog.name) ? prog.name : key))
+      .child(div().font_semibold().text_size(S().small).child(displayNameForAgent(key, this.programMap)))
       .child(div().text_size(S().small).text_color(missing ? t.ansi1 : (auth === "needs_login" ? t.blocked : t.muted)).child(`· ${statusText}`))
       .when(auth === "needs_login", (el) => el.child(secondaryBtn(`login-${key}`, "Sign in →", t, () => this.openSignInTab(key), true)))
       .when(missing && !!AGENT_INSTALLERS[key], (el) => el.child(secondaryBtn(`install-${key}`, "Install & sign in →", t, () => this.openInstallTab(key), true)));
@@ -1062,7 +1159,7 @@ export default class WorkflowStudio extends View {
     if (this.tools.checking && !Object.keys(this.tools.status).length) return null;
     const isWin = this.isWindows();
     const items = this.setupItems();
-    const label = (k) => (AGENT_INSTALLERS[k] ? AGENT_INSTALLERS[k].label : k);
+    const label = (k) => (AGENT_INSTALLERS[k] ? AGENT_INSTALLERS[k].label : displayNameForAgent(k, this.programMap));
     const needsLogin = items.signIn.filter((k) => !items.install.includes(k));
     const missingAgentsNoInstaller = this.chosenAgents().filter((k) => !AGENT_INSTALLERS[k] && this.agentMissing(k));
     const stale = this.staleForCore();
@@ -1097,30 +1194,29 @@ export default class WorkflowStudio extends View {
 
     if (missingAgentsNoInstaller.length) {
       rows.push(div().text_size(s.small).text_color(t.muted).child(
-        `${missingAgentsNoInstaller.join(", ")}: install it yourself, then click Re-check in Gate Toolchain.`));
+        `${missingAgentsNoInstaller.map(label).join(", ")}: install it yourself, then click Re-check in Gate Toolchain.`));
     }
 
     if (stale.length) {
-      const cr = this.coreRestart;
-      const btnLabel = cr.state === "running" ? "Restarting…"
-        : (cr.state === "confirm" ? `Restart anyway: ends ${cr.live} running terminal${cr.live === 1 ? "" : "s"} →` : "Refresh Herdr's PATH →");
+      const btnLabel = this.coreRestart.state === "running" ? "Refreshing…" : "Refresh Herdr's PATH →";
       rows.push(v_flex().gap(5).p(10).rounded(7).border_1().border_color(t.blocked).bg(t.background)
         .child(h_flex().gap(10).items_center().justify_between()
           .child(div().flex_1().min_w(0).font_semibold().child("Herdr's terminals can't see new installs yet"))
           .child(secondaryBtn("restart-core", btnLabel, t, (_e, cx) => this.restartCore(cx), true)))
         .child(div().text_size(s.small).text_color(t.muted).child(
           `${stale.join(", ")} ${stale.length === 1 ? "is" : "are"} installed, but herdr-core kept the PATH it had when it started, `
-          + "so the lead and workers wouldn't find them. Refreshing restarts herdr-core (not the Herdr window).")));
+          + "so the lead and workers wouldn't find them. Refreshing updates herdr-core for new terminals; running terminals stay alive.")));
     }
 
     return rows.length ? v_flex().gap(8).children(rows) : null;
   }
 
   cycleTierAgent(tierKey, cx) {
-    const src = this.selectableAgents.length > 0 ? this.selectableAgents : [{ key: "claude" }, { key: "codex" }];
+    const src = this.selectableAgents.length > 0 ? this.selectableAgents : FALLBACK_AGENTS;
     const keys = src.map((a) => a.key);
     const cur = this.tierAgents[tierKey] || keys[0];
     const idx = keys.indexOf(cur);
+    this.pickedAgents = true;
     this.tierAgents[tierKey] = keys[(idx + 1) % keys.length];
     cx.notify();
   }
@@ -1178,6 +1274,7 @@ export default class WorkflowStudio extends View {
               .child(section("2 · ORCHESTRATOR AGENT (LEAD — PLANS, CONTRACTS & REVIEW)"))
               .child(div().text_size(s.small).text_color(t.muted).child(`Command: ${commandForAgent(roles.lead, "lead", this.programMap[roles.lead]?.run)}`)))
             .child(this.renderAgentPicker(t, "pick-lead", this.leadAgent, (key, cx) => {
+              this.pickedAgents = true;
               this.leadAgent = key;
               cx.notify();
             })))
@@ -1187,6 +1284,7 @@ export default class WorkflowStudio extends View {
             .child(h_flex().justify_between().items_center()
               .child(section("3 · IMPLEMENTER WORKERS (ISOLATED GIT WORKTREES)"))
               .child(secondaryBtn("split-tiers", this.splitTiers ? "Use single worker agent" : "Customize per tier…", t, (_e, cx) => {
+                this.pickedAgents = true;
                 this.splitTiers = !this.splitTiers;
                 if (!this.splitTiers) {
                   this.tierAgents = { t1: this.workerAgent, t2: this.workerAgent, t3: this.workerAgent };
@@ -1195,6 +1293,7 @@ export default class WorkflowStudio extends View {
               }, true)))
             .when(!this.splitTiers, (el) => el
               .child(this.renderAgentPicker(t, "pick-worker", this.workerAgent, (key, cx) => {
+                this.pickedAgents = true;
                 this.workerAgent = key;
                 this.tierAgents = { t1: key, t2: key, t3: key };
                 cx.notify();
@@ -1208,13 +1307,13 @@ export default class WorkflowStudio extends View {
                   ["t3", "Tier 3 · High (Escalation)"],
                 ].map(([tk, label]) => {
                   const k = this.tierAgents[tk];
-                  const prog = this.programMap[k];
+                  const prog = this.programMap[k] || FALLBACK_AGENTS.find((a) => a.key === k);
                   return h_flex().id(`tier-${tk}`).h(30).px(10).gap(6).items_center().rounded(6).cursor_pointer()
                     .border_1().border_color(t.accent).bg(t.chrome).hover((st) => st.bg(t.hover))
                     .on_mouse_down("left", stop).on_click((_e, cx) => this.cycleTierAgent(tk, cx))
                     .child(div().text_size(s.small).text_color(t.muted).child(`${label}:`))
                     .child(this.renderAgentIcon(t, prog, 13))
-                    .child(div().font_semibold().text_size(s.small).child((prog && prog.name) ? prog.name : k));
+                    .child(div().font_semibold().text_size(s.small).child(displayNameForAgent(k, this.programMap)));
                 })))))
 
           // 4. Stack & Rigor
@@ -1239,7 +1338,8 @@ export default class WorkflowStudio extends View {
                   .text_size(s.small).when(on, (el) => el.font_semibold())
                   .hover((st) => st.bg(on ? t.selected : t.hover)).on_mouse_down("left", stop)
                   .on_click((_e, cx) => { this.rigor = k; this.checkTools(cx); }).child(label);
-              })))))
+              })))
+              .child(div().text_size(s.small).text_color(t.muted).child(this.rigorNote()))))
 
           // 5. Account Verification
           .child(v_flex().gap(6)
@@ -1263,7 +1363,7 @@ export default class WorkflowStudio extends View {
       // Footer
       .child(h_flex().h(52).px(18).gap(10).flex_none().items_center().border_t(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().text_size(s.small).text_color(this.busy ? t.working : t.muted)
-          .child(this.busy ? this.busyText : `Open anytime via top-bar 'workflow' button or ${this.platform() === "macos" ? "Cmd" : "Ctrl"}+Shift+P → Workflow Studio`))
+          .child(this.busy ? this.busyText : `Open anytime via top-bar 'workflow' button or ${this.windowPlatform() === "macos" ? "Cmd" : "Ctrl"}+Shift+P → Workflow Studio`))
         .child(secondaryBtn("cancel-btn", "Cancel", t, () => this.close()))
         .child(primaryBtn("create-btn", this.busy ? "Launching…" : "Launch Project in Herdr", t, !this.busy, (_e, cx) => this.bootstrapProject(cx))));
   }

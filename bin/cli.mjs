@@ -77,28 +77,40 @@ try {
 }
 console.log(`[OK] Installed Workflow Studio GUI mod into ${modDst}`);
 
-function isHerdrReady() {
+function herdrStatus() {
   try {
     const out = execFileSync(herdrBin, ["status"], { stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" });
-    return /"layout"\s*:/.test(out);
+    // Ready means the status names a layout, whatever its shape (same test as install.sh/install.ps1).
+    if (!/"layout"\s*:/.test(out)) return null;
+    try {
+      return JSON.parse(out);
+    } catch {
+      return {}; // ready, but no overlays to read: mod.open runs as before
+    }
   } catch {
-    return false;
+    return null;
   }
 }
 
-if (!isHerdrReady()) {
+let status = herdrStatus();
+if (!status) {
   console.log("Starting Herdr…");
   const child = spawn(herdrBin, [], { detached: true, stdio: "ignore" });
   child.unref();
   for (let i = 0; i < 30; i++) {
     await new Promise((r) => setTimeout(r, 500));
-    if (isHerdrReady()) break;
+    status = herdrStatus();
+    if (status) break;
   }
 }
 
-if (isHerdrReady()) {
+if (status) {
   try {
-    execFileSync(herdrBin, ["do", "mod.open", JSON.stringify({ name: "workflow-studio" })], { stdio: "ignore" });
+    // mod.open toggles, so leave an already-open overlay in place (Herdr hot-reloads the updated files).
+    const alreadyOpen = Array.isArray(status.overlays) && JSON.stringify(status.overlays).includes("workflow-studio");
+    if (!alreadyOpen) {
+      execFileSync(herdrBin, ["do", "mod.open", JSON.stringify({ name: "workflow-studio" })], { stdio: "ignore" });
+    }
     console.log("[OK] Opened Workflow Studio inside Herdr!");
   } catch {
     console.log("[!] Press Ctrl+Shift+P (Cmd+Shift+P on macOS) in Herdr -> 'Workflow Studio: New / Setup Project…'");

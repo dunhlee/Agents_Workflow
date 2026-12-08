@@ -67,7 +67,10 @@ if ! herdr_ready; then
   done
 fi
 
-if herdr-app do mod.open '{"name":"workflow-studio"}' >/dev/null 2>&1; then
+# mod.open toggles, so leave an already-open overlay in place (Herdr hot-reloads the updated files).
+if herdr-app status 2>/dev/null | tr -d '\n' | grep -q '"overlays"[[:space:]]*:[[:space:]]*\[[^]]*workflow-studio'; then
+  echo "[OK] Opened Workflow Studio inside Herdr!"
+elif herdr-app do mod.open '{"name":"workflow-studio"}' >/dev/null 2>&1; then
   echo "[OK] Opened Workflow Studio inside Herdr!"
 else
   echo "[!] Open Herdr and press Cmd/Ctrl+Shift+P -> 'Workflow Studio: New / Setup Project…'"

@@ -66,7 +66,7 @@ export function commandForAgent(agentKey, role, runArgv) {
 export function leadArgvForAgent(agentKey, runArgv) {
   const k = String(agentKey || "claude").toLowerCase();
   if (k === "claude") return ["claude", "--model", "opus", "--effort", "high"];
-  if (k === "antigravity" || k === "agy") return ["agy"];
+  if (k === "antigravity" || k === "agy") return ["agy", "--effort", "high"];
   if (k === "codex") return ["codex", "--no-daemon", "-c", 'model_reasoning_effort="high"'];
   if (Array.isArray(runArgv) && runArgv.length > 0) return [...runArgv];
   return [k];
@@ -239,43 +239,91 @@ AGENT_INSTALLERS.agy = AGENT_INSTALLERS.antigravity;
 // before an install doesn't have them yet, so the setup script adds them itself.
 export const UNIX_EXTRA_PATH = ["$HOME/.local/bin", "$HOME/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin"];
 
+const psQuote = (s) => "'" + String(s).replace(/'/g, "''") + "'";
+const shQuote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+
+function loginSpecForAgent(key, programMap, isWindows) {
+  if (AGENT_INSTALLERS[key]) return AGENT_INSTALLERS[key];
+  const prog = programMap && programMap[key];
+  const run = (prog && Array.isArray(prog.run) && prog.run.length) ? prog.run : [key];
+  const bin = String(run[0] || "").trim();
+  if (!/^[A-Za-z0-9._-]+$/.test(bin)) return null;
+  const quote = isWindows ? psQuote : shQuote;
+  const login = run.map((a) => (/^[A-Za-z0-9._/:=-]+$/.test(String(a)) ? String(a) : quote(a))).join(" ");
+  return { label: displayNameForAgent(key, programMap), bin, login, interactive: true };
+}
+
 // One script for a setup tab: installs the given gate tools (Git first), then the given agent CLIs,
 // then signs in to the given agents (one that starts itself to sign in goes last), and finally
 // reopens Workflow Studio, which reads the new PATH on its own: no Herdr restart.
 // Each step runs even if an earlier one failed, so one bad install doesn't block the rest.
 // Returns "" when there is nothing to do.
-export function setupScript({ tools = [], install = [], signIn = [] }, isWindows) {
+export function setupScript({ tools = [], install = [], signIn = [] }, isWindows, programMap = {}) {
   const toolSteps = tools.map((k) => GATE_TOOLS[k]).filter((tl) => tl && (isWindows ? tl.win : tl.unix));
-  const uniq = (keys) => [...new Set(keys.map((k) => AGENT_INSTALLERS[k]).filter(Boolean))];
-  const installs = uniq(install).filter((a) => (isWindows ? a.win : a.unix));
-  const logins = uniq(signIn).sort((a, b) => Number(!!a.interactive) - Number(!!b.interactive));
+  const uniq = (keys, mapFn) => {
+    const seen = new Set();
+    const out = [];
+    for (const k of keys) {
+      const item = mapFn(k);
+      if (item && !seen.has(item.bin)) { seen.add(item.bin); out.push(item); }
+    }
+    return out;
+  };
+  const installs = uniq(install, (k) => AGENT_INSTALLERS[k]).filter((a) => (isWindows ? a.win : a.unix));
+  const installBins = new Set(installs.map((a) => a.bin));
+  const logins = uniq(signIn, (k) => loginSpecForAgent(k, programMap, isWindows))
+    .sort((a, b) => Number(!!a.interactive) - Number(!!b.interactive));
   if (toolSteps.length + installs.length + logins.length === 0) return "";
 
   if (isWindows) {
     const lines = [
       "$ErrorActionPreference = 'Continue'",
+      "$script:wfPathChanged = $false",
+      // Persist new per-user install folders (e.g. ~/.local/bin from Claude Code) to HKCU\Environment\Path
+      // while keeping REG_EXPAND_SZ and %VAR% entries intact, so herdr-core and new tabs find them at once.
+      "function Add-WfUserPath([string]$Dir) {",
+      "  if (-not $Dir -or -not (Test-Path -LiteralPath $Dir)) { return }",
+      "  $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",
+      "  try {",
+      "    $raw = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
+      "    $parts = @($raw -split ';' | Where-Object { $_ })",
+      "    if (-not ($parts | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\\') -ieq $Dir.TrimEnd('\\') })) {",
+      "      $k.SetValue('Path', (($parts + $Dir) -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)",
+      "      $script:wfPathChanged = $true",
+      "    }",
+      "  } finally { $k.Close() }",
+      "}",
       // Herdr gives new tabs the current user and system PATH; this re-reads it after each install.
       "function Update-WfPath { $env:Path = @([Environment]::GetEnvironmentVariable('Path', 'Machine'), "
         + "[Environment]::GetEnvironmentVariable('Path', 'User'), (Join-Path $HOME '.local\\bin'), "
-        + "(Join-Path $env:LOCALAPPDATA 'agy\\bin'), (Join-Path $env:LOCALAPPDATA 'Microsoft\\WinGet\\Links')) -join ';' }",
+        + "(Join-Path $HOME '.cargo\\bin'), (Join-Path $env:LOCALAPPDATA 'agy\\bin'), "
+        + "(Join-Path $env:APPDATA 'npm'), (Join-Path $env:LOCALAPPDATA 'Microsoft\\WinGet\\Links')) -join ';' }",
+      "Update-WfPath",
     ];
     for (const tl of toolSteps) {
-      lines.push("Write-Host '==> Installing " + tl.label + "' -ForegroundColor Cyan", tl.win, "Update-WfPath");
+      lines.push("Write-Host " + psQuote("==> Installing " + tl.label) + " -ForegroundColor Cyan", tl.win, "Update-WfPath");
       if (tl === GATE_TOOLS.git) lines.push("& { " + ADD_GIT_SH_TO_USER_PATH_PS + " }", "Update-WfPath");
     }
     for (const a of installs) {
       lines.push(
-        "Write-Host '==> Installing " + a.label + "' -ForegroundColor Cyan",
+        "Write-Host " + psQuote("==> Installing " + a.label) + " -ForegroundColor Cyan",
         // A child scope keeps the installer's StrictMode and $ErrorActionPreference out of this script.
         "try { & { irm " + a.win + " | iex } } catch { Write-Host \"Install failed: $_\" -ForegroundColor Red }",
         "Update-WfPath",
+        "$wfCmd = Get-Command " + psQuote(a.bin) + " -ErrorAction SilentlyContinue; if ($wfCmd -and $wfCmd.Source) { Add-WfUserPath (Split-Path $wfCmd.Source -Parent) }",
       );
     }
+    lines.push(
+      "if ($script:wfPathChanged) { [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', '1', 'User'); [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', $null, 'User'); Update-WfPath }",
+    );
     for (const a of logins) {
+      const missingMsg = installBins.has(a.bin)
+        ? `${a.bin} was not found: its install above did not finish.`
+        : `${a.bin} was not found on PATH.`;
       lines.push(
-        "if (Get-Command " + a.bin + " -ErrorAction SilentlyContinue) { Write-Host '==> Signing in to " + a.label + "' -ForegroundColor Cyan; "
-          + (a.interactive ? "Write-Host 'Sign in, then quit " + a.label + " to carry on.' -ForegroundColor Yellow; " : "")
-          + a.login + " } else { Write-Host '" + a.bin + " was not found: its install above did not finish.' -ForegroundColor Yellow }",
+        "if (Get-Command " + psQuote(a.bin) + " -ErrorAction SilentlyContinue) { Write-Host " + psQuote("==> Signing in to " + a.label) + " -ForegroundColor Cyan; "
+          + (a.interactive ? "Write-Host " + psQuote("Sign in, then quit " + a.label + " to carry on.") + " -ForegroundColor Yellow; " : "")
+          + a.login + " } else { Write-Host " + psQuote(missingMsg) + " -ForegroundColor Yellow }",
       );
     }
     lines.push(
@@ -286,7 +334,7 @@ export function setupScript({ tools = [], install = [], signIn = [] }, isWindows
       "$open = $false; try { $open = ((herdr-app status | Out-String | ConvertFrom-Json).overlays | ConvertTo-Json -Depth 8 -Compress) -match 'workflow-studio' } catch { }",
       // powershell.exe is Windows PowerShell 5.1, which passes a native argument's quotes unescaped.
       "if (-not $open) { herdr-app do mod.open '{\\\"name\\\":\\\"workflow-studio\\\"}' | Out-Null; "
-        + "if ($LASTEXITCODE -ne 0) { Write-Host 'Press Ctrl+Shift+P -> Workflow Studio to reopen it.' } }",
+        + "if ($LASTEXITCODE -ne 0) { Write-Host 'Press Ctrl+Shift+P -> Workflow Studio to reopen it.' -ForegroundColor Yellow; [void][Console]::ReadLine() } }",
       "",
     );
     return lines.join("\n");
@@ -296,13 +344,16 @@ export function setupScript({ tools = [], install = [], signIn = [] }, isWindows
     "wf_path() { PATH=\"" + UNIX_EXTRA_PATH.join(":") + ":$PATH\"; export PATH; hash -r 2>/dev/null; }",
     "wf_path",
   ];
-  for (const tl of toolSteps) lines.push("echo '==> Installing " + tl.label + "'", tl.unix, "wf_path");
-  for (const a of installs) lines.push("echo '==> Installing " + a.label + "'", a.unix, "wf_path");
+  for (const tl of toolSteps) lines.push("echo " + shQuote("==> Installing " + tl.label), tl.unix, "wf_path");
+  for (const a of installs) lines.push("echo " + shQuote("==> Installing " + a.label), a.unix, "wf_path");
   for (const a of logins) {
+    const missingMsg = installBins.has(a.bin)
+      ? `${a.bin} was not found: its install above did not finish.`
+      : `${a.bin} was not found on PATH.`;
     lines.push(
-      "if command -v " + a.bin + " >/dev/null 2>&1; then echo '==> Signing in to " + a.label + "'; "
-        + (a.interactive ? "echo 'Sign in, then quit " + a.label + " to carry on.'; " : "")
-        + a.login + "; else echo '" + a.bin + " was not found: its install above did not finish.'; fi",
+      "if command -v " + shQuote(a.bin) + " >/dev/null 2>&1; then echo " + shQuote("==> Signing in to " + a.label) + "; "
+        + (a.interactive ? "echo " + shQuote("Sign in, then quit " + a.label + " to carry on.") + "; " : "")
+        + a.login + "; else echo " + shQuote(missingMsg) + "; fi",
     );
   }
   lines.push(
@@ -311,7 +362,7 @@ export function setupScript({ tools = [], install = [], signIn = [] }, isWindows
     // mod.open toggles, so open the wizard only if it isn't showing already.
     "if herdr-app status 2>/dev/null | tr -d '\\n' | grep -q '\"overlays\": *\\[[^]]*workflow-studio'; then :; "
       + "elif ! herdr-app do mod.open '{\"name\":\"workflow-studio\"}' >/dev/null 2>&1; then "
-      + "echo 'Press Cmd/Ctrl+Shift+P -> Workflow Studio to reopen it.'; fi",
+      + "printf 'Press Cmd/Ctrl+Shift+P -> Workflow Studio to reopen it. '; read -r _ || true; fi",
     "",
   );
   return lines.join("\n");
@@ -420,7 +471,7 @@ function auditRecipe(s) {
     '[script("sh")]',
     "audit:",
     "    set -u",
-    "    mb=$(git merge-base {{base}} HEAD)",
+    "    mb=$(git merge-base {{base}} HEAD) || exit 1",
     "    added() { git diff --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ -U0 \"$mb\" -- \"$@\"; }",
     "    plus() { grep -E '^\\+' | grep -vE '^\\+\\+\\+ ' || true; }",
     "    fail=0",
@@ -431,10 +482,17 @@ function auditRecipe(s) {
     "    [ -n \"$csha\" ] || csha=$(git log --reverse --format=%H --grep='^contract:' \"$mb..HEAD\" | head -n 1)",
     "    if [ -n \"$csha\" ]; then",
     "        files=$(git diff-tree --no-commit-id --name-only -r \"$csha\" -- {{test_paths}})",
-    "        if [ -n \"$files\" ] && ! git diff --quiet --no-ext-diff \"$csha\" -- $files; then",
-    "            echo \"audit: contract tests changed since $csha (they are immutable; add new tests in new files):\" >&2",
-    "            git diff --stat --no-ext-diff \"$csha\" -- $files >&2",
-    "            fail=1",
+    "        if [ -n \"$files\" ]; then",
+    "            nl=$(printf '\\n_'); oifs=$IFS; IFS=${nl%_}; set -f",
+    "            git diff --quiet --no-ext-diff \"$csha\" -- $files",
+    "            rc=$?; set +f; IFS=$oifs",
+    "            if [ \"$rc\" -ne 0 ]; then",
+    "                echo \"audit: contract tests changed since $csha (they are immutable; add new tests in new files):\" >&2",
+    "                oifs=$IFS; IFS=${nl%_}; set -f",
+    "                git diff --stat --no-ext-diff \"$csha\" -- $files >&2",
+    "                set +f; IFS=$oifs",
+    "                fail=1",
+    "            fi",
     "        fi",
     "    fi",
     "    # B. Tests are never deleted or skipped after the contract (or, without one, the merge-base).",
