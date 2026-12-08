@@ -247,9 +247,15 @@ function loginSpecForAgent(key, programMap, isWindows) {
   const prog = programMap && programMap[key];
   const run = (prog && Array.isArray(prog.run) && prog.run.length) ? prog.run : [key];
   const bin = String(run[0] || "").trim();
-  if (!/^[A-Za-z0-9._-]+$/.test(bin)) return null;
+  // A name or a full path (programs.json may give either); never a control character.
+  if (!bin || /[\u0000-\u001f\u007f]/.test(bin)) return null;
   const quote = isWindows ? psQuote : shQuote;
-  const login = run.map((a) => (/^[A-Za-z0-9._/:=-]+$/.test(String(a)) ? String(a) : quote(a))).join(" ");
+  const words = run.map((a, i) => {
+    const s = i === 0 ? bin : String(a);
+    return /^[A-Za-z0-9._/:=-]+$/.test(s) ? s : quote(s);
+  }).join(" ");
+  // PowerShell runs a quoted path only through the call operator.
+  const login = isWindows ? "& " + words : words;
   return { label: displayNameForAgent(key, programMap), bin, login, interactive: true };
 }
 

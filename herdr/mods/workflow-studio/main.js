@@ -651,7 +651,10 @@ export default class WorkflowStudio extends View {
   runSetup(items, tabName) {
     const isWin = this.isWindows();
     const script = setupScript(items, isWin, this.programMap);
-    if (!script) return;
+    if (!script) {
+      notify({ title: "Nothing to run", body: "Workflow Studio couldn't work out a command for this step. Run it yourself in a terminal, then click Re-check.", level: "warning" });
+      return;
+    }
     const argv = isWin
       ? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", psEncodedCommand(script)]
       : ["sh", "-c", script];
