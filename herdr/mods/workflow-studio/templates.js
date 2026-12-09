@@ -165,7 +165,35 @@ export const GATE_TOOLS = {
   },
   "cargo-mutants": { bin: "cargo-mutants", label: "cargo-mutants", win: cargoInstall("cargo-mutants"), unix: cargoInstall("cargo-mutants") },
   "diff-cover": { bin: "diff-cover", label: "diff-cover", win: pipxWin("diff-cover"), unix: pipxUnix("diff-cover") },
-  pnpm: { bin: "pnpm", label: "pnpm", hint: "needs Node.js (https://nodejs.org)", win: "npm install -g pnpm", unix: "npm install -g pnpm" },
+  pnpm: {
+    bin: "pnpm", label: "pnpm", hint: "see https://pnpm.io/installation",
+    win: "try { & { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; "
+      + "([string](irm https://get.pnpm.io/install.ps1)).TrimStart([char]0xFEFF) | iex } } catch { "
+      + "if (Get-Command npm -ErrorAction SilentlyContinue) { npm install -g pnpm } "
+      + "elseif (Get-Command winget -ErrorAction SilentlyContinue) { winget install --id pnpm.pnpm -e --source winget } "
+      + "else { Write-Host \"Install failed: $_\" -ForegroundColor Red } }",
+    unix: "if command -v curl >/dev/null 2>&1; then curl -fsSL https://get.pnpm.io/install.sh | sh -; "
+      + "elif command -v wget >/dev/null 2>&1; then wget -qO- https://get.pnpm.io/install.sh | sh -; "
+      + "elif command -v brew >/dev/null 2>&1; then brew install pnpm; "
+      + "elif command -v npm >/dev/null 2>&1; then npm install -g pnpm; "
+      + "else echo 'Install pnpm from https://pnpm.io/installation'; fi",
+  },
+  node: {
+    bin: "node", label: "node", hint: "install Node.js from https://nodejs.org",
+    win: "if (Get-Command pnpm -ErrorAction SilentlyContinue) { "
+      + "$pmaj = ((& pnpm --version 2>$null) -split '\\.')[0] -as [int]; "
+      + "if ($pmaj -ge 11) { pnpm runtime set node lts -g } else { pnpm env use --global lts } } "
+      + "elseif (Get-Command winget -ErrorAction SilentlyContinue) { winget install --id OpenJS.NodeJS.LTS -e --source winget } "
+      + "else { Write-Host 'Install Node.js from https://nodejs.org' -ForegroundColor Yellow }",
+    unix: "if command -v pnpm >/dev/null 2>&1; then "
+      + "pmaj=$(pnpm --version 2>/dev/null | cut -d. -f1); "
+      + "if [ \"${pmaj:-0}\" -ge 11 ] 2>/dev/null; then pnpm runtime set node lts -g; else pnpm env use --global lts; fi; "
+      + "elif command -v brew >/dev/null 2>&1; then brew install node; "
+      + "elif command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y nodejs; "
+      + "elif command -v dnf >/dev/null 2>&1; then sudo dnf install -y nodejs; "
+      + "elif command -v pacman >/dev/null 2>&1; then sudo pacman -S --needed --noconfirm nodejs; "
+      + "else echo 'Install Node.js from https://nodejs.org'; fi",
+  },
   ruff: { bin: "ruff", label: "ruff", win: pipxWin("ruff"), unix: pipxUnix("ruff") },
   pytest: {
     bin: "pytest", label: "pytest",
@@ -185,7 +213,7 @@ export function gateTools(stack, rigor) {
     if (cov) keys.push("cargo-llvm-cov", "diff-cover");
     if (strict) keys.push("cargo-mutants");
   } else if (stack === "typescript") {
-    keys.push("pnpm");
+    keys.push("pnpm", "node");
     if (cov) keys.push("diff-cover");
   } else if (stack === "python") {
     keys.push("ruff", "pytest");
@@ -235,9 +263,18 @@ export const AGENT_INSTALLERS = {
 };
 AGENT_INSTALLERS.agy = AGENT_INSTALLERS.antigravity;
 
-// Per-user folders the installers above (and cargo, Homebrew) put programs in. A tab started
+// Per-user folders the installers above (and pnpm, cargo, Homebrew) put programs in. A tab started
 // before an install doesn't have them yet, so the setup script adds them itself.
-export const UNIX_EXTRA_PATH = ["$HOME/.local/bin", "$HOME/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin"];
+export const UNIX_EXTRA_PATH = [
+  "$HOME/.local/bin",
+  "$HOME/.local/share/pnpm/bin",
+  "$HOME/.local/share/pnpm",
+  "$HOME/Library/pnpm/bin",
+  "$HOME/Library/pnpm",
+  "$HOME/.cargo/bin",
+  "/opt/homebrew/bin",
+  "/usr/local/bin",
+];
 
 const psQuote = (s) => "'" + String(s).replace(/'/g, "''") + "'";
 const shQuote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
@@ -289,6 +326,8 @@ export function setupScript({ tools = [], install = [], signIn = [] }, isWindows
       // while keeping REG_EXPAND_SZ and %VAR% entries intact, so herdr-core and new tabs find them at once.
       "function Add-WfUserPath([string]$Dir) {",
       "  if (-not $Dir -or -not (Test-Path -LiteralPath $Dir)) { return }",
+      "  $sys = @(([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';') | Where-Object { $_ })",
+      "  if ($sys | Where-Object { $_.TrimEnd('\\') -ieq $Dir.TrimEnd('\\') }) { return }",
       "  $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",
       "  try {",
       "    $raw = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
@@ -300,14 +339,28 @@ export function setupScript({ tools = [], install = [], signIn = [] }, isWindows
       "  } finally { $k.Close() }",
       "}",
       // Herdr gives new tabs the current user and system PATH; this re-reads it after each install.
-      "function Update-WfPath { $env:Path = @([Environment]::GetEnvironmentVariable('Path', 'Machine'), "
+      // Syncs PNPM_HOME first so a fresh `%PNPM_HOME%\bin` entry in User Path expands in this session.
+      "function Update-WfPath {",
+      "  $pn = [Environment]::GetEnvironmentVariable('PNPM_HOME', 'User')",
+      "  if (-not $pn -and $env:LOCALAPPDATA -and (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'pnpm'))) { $pn = Join-Path $env:LOCALAPPDATA 'pnpm' }",
+      "  if ($pn) { $env:PNPM_HOME = $pn }",
+      "  $env:Path = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'), "
         + "[Environment]::GetEnvironmentVariable('Path', 'User'), (Join-Path $HOME '.local\\bin'), "
         + "(Join-Path $HOME '.cargo\\bin'), (Join-Path $env:LOCALAPPDATA 'agy\\bin'), "
-        + "(Join-Path $env:APPDATA 'npm'), (Join-Path $env:LOCALAPPDATA 'Microsoft\\WinGet\\Links')) -join ';' }",
+        + "$(if ($env:PNPM_HOME) { Join-Path $env:PNPM_HOME 'bin' }), $env:PNPM_HOME, "
+        + "(Join-Path $env:LOCALAPPDATA 'pnpm\\bin'), (Join-Path $env:LOCALAPPDATA 'pnpm'), "
+        + "(Join-Path $env:ProgramFiles 'nodejs'), (Join-Path $env:APPDATA 'npm'), "
+        + "(Join-Path $env:LOCALAPPDATA 'Microsoft\\WinGet\\Links')) | Where-Object { $_ }) -join ';'",
+      "}",
       "Update-WfPath",
     ];
     for (const tl of toolSteps) {
-      lines.push("Write-Host " + psQuote("==> Installing " + tl.label) + " -ForegroundColor Cyan", tl.win, "Update-WfPath");
+      lines.push(
+        "Write-Host " + psQuote("==> Installing " + tl.label) + " -ForegroundColor Cyan",
+        tl.win,
+        "Update-WfPath",
+        "$wfCmd = Get-Command " + psQuote(tl.bin) + " -ErrorAction SilentlyContinue; if ($wfCmd -and $wfCmd.Source) { Add-WfUserPath (Split-Path $wfCmd.Source -Parent) }",
+      );
       if (tl === GATE_TOOLS.git) lines.push("& { " + ADD_GIT_SH_TO_USER_PATH_PS + " }", "Update-WfPath");
     }
     for (const a of installs) {
@@ -319,9 +372,12 @@ export function setupScript({ tools = [], install = [], signIn = [] }, isWindows
         "$wfCmd = Get-Command " + psQuote(a.bin) + " -ErrorAction SilentlyContinue; if ($wfCmd -and $wfCmd.Source) { Add-WfUserPath (Split-Path $wfCmd.Source -Parent) }",
       );
     }
-    lines.push(
-      "if ($script:wfPathChanged) { [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', '1', 'User'); [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', $null, 'User'); Update-WfPath }",
-    );
+    if (toolSteps.length + installs.length > 0) {
+      // Broadcast WM_SETTINGCHANGE even when an installer (pnpm setup, winget, pipx) edited HKCU\Environment itself.
+      lines.push("[Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', '1', 'User'); [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', $null, 'User'); Update-WfPath");
+    } else {
+      lines.push("if ($script:wfPathChanged) { [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', '1', 'User'); [Environment]::SetEnvironmentVariable('HERDR_WF_PATH_REFRESH', $null, 'User'); Update-WfPath }");
+    }
     for (const a of logins) {
       const missingMsg = installBins.has(a.bin)
         ? `${a.bin} was not found: its install above did not finish.`
@@ -347,7 +403,11 @@ export function setupScript({ tools = [], install = [], signIn = [] }, isWindows
   }
 
   const lines = [
-    "wf_path() { PATH=\"" + UNIX_EXTRA_PATH.join(":") + ":$PATH\"; export PATH; hash -r 2>/dev/null; }",
+    "wf_path() { "
+      + "if [ -z \"${PNPM_HOME:-}\" ]; then "
+      + "if [ -d \"$HOME/Library/pnpm\" ]; then PNPM_HOME=\"$HOME/Library/pnpm\"; export PNPM_HOME; "
+      + "elif [ -d \"${XDG_DATA_HOME:-$HOME/.local/share}/pnpm\" ]; then PNPM_HOME=\"${XDG_DATA_HOME:-$HOME/.local/share}/pnpm\"; export PNPM_HOME; fi; fi; "
+      + "PATH=\"${PNPM_HOME:+$PNPM_HOME/bin:$PNPM_HOME:}" + UNIX_EXTRA_PATH.join(":") + ":$PATH\"; export PATH; hash -r 2>/dev/null; }",
     "wf_path",
   ];
   for (const tl of toolSteps) lines.push("echo " + shQuote("==> Installing " + tl.label), tl.unix, "wf_path");
