@@ -84,7 +84,7 @@ function stackFromMarkers(found) {
 
 // Updates. Releases are this repo's vX.Y.Z tags; MOD_VERSION must equal package.json's "version"
 // and the tag it ships in. Nothing reaches the network until the person clicks "Check for updates".
-const MOD_VERSION = "0.1.12";
+const MOD_VERSION = "0.1.13";
 const UPDATE_REPO = "dunhlee/Agents_Workflow";
 const RELEASE_TAG_RE = /^v(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/;
 
